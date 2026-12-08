@@ -46,7 +46,9 @@ function getSuggestedPrompts(context, issueKey) {
   }
 
   // Derive a stable seed from issue key so suggestions vary across issues
-  const seed = (issueKey || "").split("").reduce((acc, c) => acc + c.charCodeAt(0), 0);
+  const seed = (issueKey || "")
+    .split("")
+    .reduce((acc, c) => acc + c.charCodeAt(0), 0);
 
   // If issue is still under active investigation / open
   if (context.effectivelyResolved === false) {
@@ -517,7 +519,6 @@ const App = () => {
       {/* VIEW B: In-Panel Chat (Wireframe design — fixed height inner scroll) */}
       {isChatOpen && (
         <Stack space="space.100">
-
           {/* ── Briefing card: collapsed summary pinned at top of chat ── */}
           {context.aiHeading && (
             <Box
@@ -547,15 +548,12 @@ const App = () => {
           {/* ── Scrollable message list — fixed height so panel never grows ── */}
           <Box
             xcss={xcss({
-              height: "340px",
+              height: "240px",
               overflowY: "auto",
               overflowX: "hidden",
             })}
           >
             <Stack space="space.150" padding="space.050">
-
-
-
               {chatMessages.map((msg) => {
                 // Format timestamp for the tooltip label — shown on hover of avatar
                 const tooltipLabel = msg.timestamp
@@ -587,8 +585,16 @@ const App = () => {
                   return (
                     <Stack key={msg.id} space="space.050" alignBlock="end">
                       {/* Name (left of the pfp) + pfp (rightmost) — spread pushes them apart */}
-                      <Inline spread="end" space="space.075" alignBlock="center">
-                        <Text size="small" color="color.text.subtle" weight="medium">
+                      <Inline
+                        spread="end"
+                        space="space.075"
+                        alignBlock="center"
+                      >
+                        <Text
+                          size="small"
+                          color="color.text.subtle"
+                          weight="medium"
+                        >
                           {name}
                         </Text>
                         {/*
@@ -598,11 +604,20 @@ const App = () => {
                           If there is no accountId, fall back to a subtle initials circle.
                         */}
                         {msg.authorAccountId ? (
-                          <Tooltip content={tooltipLabel || name} position="top">
-                            <User accountId={msg.authorAccountId} hideDisplayName={true} />
+                          <Tooltip
+                            content={tooltipLabel || name}
+                            position="top"
+                          >
+                            <User
+                              accountId={msg.authorAccountId}
+                              hideDisplayName={true}
+                            />
                           </Tooltip>
                         ) : (
-                          <Tooltip content={tooltipLabel || name} position="top">
+                          <Tooltip
+                            content={tooltipLabel || name}
+                            position="top"
+                          >
                             <Box
                               backgroundColor="color.background.accent.blue.subtler"
                               paddingBlock="space.025"
@@ -615,7 +630,11 @@ const App = () => {
                                 textAlign: "center",
                               })}
                             >
-                              <Text size="small" color="color.text.accent.blue.bolder" weight="bold">
+                              <Text
+                                size="small"
+                                color="color.text.accent.blue.bolder"
+                                weight="bold"
+                              >
                                 {abbr}
                               </Text>
                             </Box>
@@ -649,7 +668,10 @@ const App = () => {
                       for width/height so Forge's xcss engine applies them correctly.
                     */}
                     <Inline space="space.075" alignBlock="center">
-                      <Tooltip content={tooltipLabel || "Recuerdo"} position="top">
+                      <Tooltip
+                        content={tooltipLabel || "Recuerdo"}
+                        position="top"
+                      >
                         <Box
                           xcss={xcss({
                             width: "space.300",
@@ -666,7 +688,11 @@ const App = () => {
                           />
                         </Box>
                       </Tooltip>
-                      <Text size="small" color="color.text.subtle" weight="medium">
+                      <Text
+                        size="small"
+                        color="color.text.subtle"
+                        weight="medium"
+                      >
                         Recuerdo
                       </Text>
                     </Inline>
@@ -713,12 +739,21 @@ const App = () => {
                         />
                       </Box>
                     </Tooltip>
-                    <Text size="small" color="color.text.subtle" weight="medium">Recuerdo</Text>
+                    <Text
+                      size="small"
+                      color="color.text.subtle"
+                      weight="medium"
+                    >
+                      Recuerdo
+                    </Text>
                   </Inline>
                   <Box
                     backgroundColor="elevation.surface.sunken"
                     padding="space.100"
-                    xcss={xcss({ borderRadius: "radius.medium", maxWidth: "90%" })}
+                    xcss={xcss({
+                      borderRadius: "radius.medium",
+                      maxWidth: "90%",
+                    })}
                   >
                     <Inline space="space.075" alignBlock="center">
                       <Spinner size="small" />
@@ -729,7 +764,6 @@ const App = () => {
                   </Box>
                 </Stack>
               )}
-
             </Stack>
           </Box>
 
@@ -770,7 +804,8 @@ const App = () => {
               {/* Send button with 0 radius, pointy corners, and permanent white background */}
               <Pressable
                 onClick={() => {
-                  if (!isSendingChat && chatInput.trim()) handleSendChatMessage();
+                  if (!isSendingChat && chatInput.trim())
+                    handleSendChatMessage();
                 }}
                 xcss={xcss({
                   width: "36px",
@@ -780,7 +815,8 @@ const App = () => {
                   borderColor: "color.border",
                   backgroundColor: "elevation.surface",
                   textAlign: "center",
-                  cursor: chatInput.trim() && !isSendingChat ? "pointer" : "default",
+                  cursor:
+                    chatInput.trim() && !isSendingChat ? "pointer" : "default",
                 })}
               >
                 <Inline alignBlock="center" alignInline="center">
@@ -801,7 +837,6 @@ const App = () => {
               </Button>
             )}
           </Inline>
-
         </Stack>
       )}
 
