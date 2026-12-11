@@ -34,6 +34,8 @@ import { RECUERDO_AVATAR } from "./avatar";
 const SOURCE_CATEGORY_LABELS = {
   description: "Issue description",
   confluence: "Confluence pages",
+  linkedIssues: "Linked issues",
+  bitbucket: "Bitbucket PRs",
   comments: "Comments",
   attachments: "Attachments",
   history: "Status changelog",
@@ -103,6 +105,16 @@ const SOURCE_TYPE_STYLES = {
     glyph: "page",
     background: "color.background.accent.teal.subtler",
     border: "color.border.accent.teal",
+  },
+  linkedIssue: {
+    glyph: "issue",
+    background: "color.background.accent.magenta.subtler",
+    border: "color.border.accent.magenta",
+  },
+  bitbucketPr: {
+    glyph: "bitbucket-pullrequests",
+    background: "color.background.accent.yellow.subtler",
+    border: "color.border.accent.yellow",
   },
 };
 const DEFAULT_SOURCE_STYLE = {
@@ -395,6 +407,14 @@ const App = () => {
     if (!source) return null;
     if (source.type === "confluence" && source.confluenceUrl) {
       return source.confluenceUrl;
+    }
+    // Linked issues open the related ticket itself, not this one.
+    if (source.type === "linkedIssue" && source.linkedIssueKey && siteUrl) {
+      return `${siteUrl}/browse/${source.linkedIssueKey}`;
+    }
+    // Pull requests open in Bitbucket (URL is built from parsed parts server-side).
+    if (source.type === "bitbucketPr" && source.bitbucketPrUrl) {
+      return source.bitbucketPrUrl;
     }
     if (siteUrl && issueKey) {
       return source.commentId
@@ -878,7 +898,9 @@ const App = () => {
                           >
                             {entry.source.type === "confluence"
                               ? "View in Confluence"
-                              : "View in Jira"}
+                              : entry.source.type === "bitbucketPr"
+                                ? "View in Bitbucket"
+                                : "View in Jira"}
                           </LinkButton>
                         </Inline>
                       )}

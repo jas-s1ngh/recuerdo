@@ -1,0 +1,197 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Recuerdo health check. Twice a day (07:00 and 19:00 IST) it calls the
+  recuerdo-bedrock-proxy Lambda in "health" mode and emails you if Bedrock
+  Mantle is failing, or if the proxy is only working via a fallback model
+  (an early sign that Mantle renamed a model).
+
+Parameters:
+  AlertEmail:
+    Type: String
+    Description: Where alerts are sent. You must click the confirmation link AWS emails you.
+  ProxyUrl:
+    Type: String
+    Default: "https://jzklkfdx7cqzgy2rjx3wcfsmte0xewuz.lambda-url.ap-southeast-2.on.aws/"
+    Description: Function URL of the recuerdo-bedrock-proxy Lambda.
+  SharedSecret:
+    Type: String
+    NoEcho: true
+    Description: Same value as the proxy's SHARED_SECRET (the x-recuerdo-secret header).
+  PrimaryModel:
+    Type: String
+    Default: "deepseek.v3.2"
+    Description: First model in the proxy's chain. A different model answering triggers a warning.
+
+Resources:
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: recuerdo-health-alerts
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref AlertEmail
+
+  FunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: publish-alerts
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref AlertTopic
+
+  HealthFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: recuerdo-health-check
+      Runtime: nodejs22.x
+      Handler: index.handler
+      Timeout: 45
+      MemorySize: 128
+      Role: !GetAtt FunctionRole.Arn
+      Environment:
+        Variables:
+          PROXY_URL: !Ref ProxyUrl
+          SHARED_SECRET: !Ref SharedSecret
+          PRIMARY_MODEL: !Ref PrimaryModel
+          TOPIC_ARN: !Ref AlertTopic
+      Code:
+        ZipFile: |
+          const { SNSClient, PublishCommand } = require("@aws-sdk/client-sns");
+          const sns = new SNSClient({});
+
+          async function check() {
+            const ctrl = new AbortController();
+            const timer = setTimeout(() => ctrl.abort(), 35000);
+            try {
+              const res = await fetch(process.env.PROXY_URL, {
+                method: "POST",
+                headers: {
+                  "Content-Type": "application/json",
+                  "x-recuerdo-secret": process.env.SHARED_SECRET,
+                },
+                body: JSON.stringify({ mode: "health", prompt: 'Reply with the JSON object {"reply":"pong"}' }),
+                signal: ctrl.signal,
+              });
+              const text = await res.text();
+              let body = {};
+              try { body = JSON.parse(text); } catch (e) { /* non-JSON error page */ }
+              return { status: res.status, body, text: text.slice(0, 800) };
+            } finally {
+              clearTimeout(timer);
+            }
+          }
+
+          exports.handler = async () => {
+            const primary = process.env.PRIMARY_MODEL;
+            let r = null;
+            let failure = "";
+            try {
+              r = await check();
+            } catch (e) {
+              failure = e.name === "AbortError" ? "no answer within 35 seconds" : "request failed: " + e.message;
+            }
+            const ok = r && r.status === 200 && r.body && r.body.ok === true;
+            if (ok && r.body.model === primary) {
+              console.log("healthy via " + r.body.model);
+              return { ok: true, model: r.body.model };
+            }
+
+            const when = new Date().toLocaleString("en-IN", { timeZone: "Asia/Kolkata" }) + " IST";
+            let subject, message;
+            if (ok) {
+              subject = "[Recuerdo] WARNING: running on fallback model " + r.body.model;
+              message = "Time: " + when + "\n\nThe AI proxy still works, but the primary model (" + primary +
+                ") did not answer, so " + r.body.model + " served the request.\n\n" +
+                "Most likely Mantle renamed or retired " + primary + ". Update MANTLE_MODELS in the " +
+                "recuerdo-bedrock-proxy Lambda (and PRIMARY_MODEL on this stack) before the fallbacks go too.";
+            } else {
+              if (!failure) {
+                failure = "HTTP " + r.status + (r.status === 401 ? " (shared secret mismatch between this stack and the proxy)" : "") +
+                  (r.body && r.body.details ? "\nPer-model failures:\n- " + [].concat(r.body.details).join("\n- ") : "\nResponse: " + r.text);
+              }
+              subject = "[Recuerdo] ALERT: AI backend is DOWN";
+              message = "Time: " + when + "\n\nThe health check could not get an answer from the proxy.\n\n" + failure +
+                "\n\nWhat to do: if the per-model failures say model not found, Mantle renamed a model. Fix the IDs in " +
+                "MANTLE_MODELS in the recuerdo-bedrock-proxy Lambda, then run this function again to confirm.";
+            }
+            await sns.send(new PublishCommand({ TopicArn: process.env.TOPIC_ARN, Subject: subject.slice(0, 100), Message: message }));
+            return { ok: false, degraded: Boolean(ok) };
+          };
+
+  SchedulerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: scheduler.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: invoke-health-check
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt HealthFunction.Arn
+
+  MorningSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: recuerdo-health-0700-ist
+      ScheduleExpression: "cron(0 7 * * ? *)"
+      ScheduleExpressionTimezone: Asia/Kolkata
+      FlexibleTimeWindow: { Mode: "OFF" }
+      Target:
+        Arn: !GetAtt HealthFunction.Arn
+        RoleArn: !GetAtt SchedulerRole.Arn
+
+  EveningSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: recuerdo-health-1900-ist
+      ScheduleExpression: "cron(0 19 * * ? *)"
+      ScheduleExpressionTimezone: Asia/Kolkata
+      FlexibleTimeWindow: { Mode: "OFF" }
+      Target:
+        Arn: !GetAtt HealthFunction.Arn
+        RoleArn: !GetAtt SchedulerRole.Arn
+
+  # Catches the checker itself crashing (bad env var, SNS problem, etc.).
+  # Backend failures are reported by the function's own email, not this alarm.
+  CheckerErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: recuerdo-health-check-crashed
+      AlarmDescription: The Recuerdo health-check function itself failed to run.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref HealthFunction
+      Statistic: Sum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertTopic
+
+Outputs:
+  TestCommand:
+    Description: Run the check right now (then watch your inbox, or the function's logs).
+    Value: !Sub "aws lambda invoke --function-name recuerdo-health-check --region ${AWS::Region} out.json"

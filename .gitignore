@@ -58,3 +58,5 @@ PROJECT_TRACKER.md
 
 assets/
 test-assets/
+*.zip
+*.patch

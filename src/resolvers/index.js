@@ -1,6 +1,23 @@
 import Resolver from "@forge/resolver";
 import api, { route } from "@forge/api";
 import { kvs } from "@forge/kvs";
+import {
+  collectLinkedIssueRefs,
+  mergeLinkedIssueDetail,
+  buildLinkedIssueSources,
+  linkedIssueFingerprintPart,
+} from "../lib/linkedIssues.js";
+import {
+  extractBitbucketPrRefs,
+  buildPrApiUrl,
+  buildCommitApiUrl,
+  normalizePullRequest,
+  buildPullRequestSources,
+  pullRequestFingerprintPart,
+  isPrCacheFresh,
+  isInaccessibleCacheFresh,
+  prCacheKey,
+} from "../lib/bitbucketPRs.js";
 
 const resolver = new Resolver();
 
@@ -30,6 +47,8 @@ const DEFAULT_SELECTION = {
   attachments: true,
   history: true,
   confluence: true,
+  linkedIssues: true,
+  bitbucket: true,
 };
 
 // Maximum characters allowed per comment in the AI prompt. Large logs or
@@ -302,6 +321,8 @@ function computeContentFingerprint({
   attachments = [],
   transitions = [],
   confluencePages = [],
+  linkedIssues = [],
+  pullRequests = [],
 }) {
   const parts = [
     description || "",
@@ -313,6 +334,8 @@ function computeContentFingerprint({
     ...confluencePages.map(
       (cp) => `${cp.pageId}|${cp.title}|${cp.text.slice(0, 50)}`,
     ),
+    ...linkedIssues.map(linkedIssueFingerprintPart),
+    ...pullRequests.map(pullRequestFingerprintPart),
   ];
   const combined = parts.join("\u0001"); // unlikely separator, avoids accidental collisions between fields
 
@@ -356,10 +379,117 @@ resolver.define("setSourceSelection", async (req) => {
   return { selection: merged };
 });
 
-// Helper to fetch all raw Jira issue details, comments, attachments, changelog, and Confluence pages
+// Fetches the extra detail (description, resolution) of one related issue.
+// - 403/404 => { inaccessible: true }: this viewer cannot open the issue, so
+//   it is left out entirely (AI results are cached and shared between
+//   viewers, so we don't cite tickets the viewer can't see).
+// - Any other failure => null: the caller still has the summary/status that
+//   Jira embedded in the parent issue's response, so the link stays citable.
+async function fetchLinkedIssueDetail(key) {
+  try {
+    const res = await safeRequestJira(
+      route`/rest/api/3/issue/${key}?fields=summary,status,resolution,description`,
+    );
+    if (res.status === 403 || res.status === 404) {
+      console.warn(`Linked issue ${key} is not accessible (${res.status}); skipping`);
+      return { inaccessible: true };
+    }
+    if (!res.ok) {
+      console.warn(`Linked issue ${key} fetch returned ${res.status}`);
+      return null;
+    }
+    const data = await res.json();
+    return {
+      summary: data.fields?.summary || "",
+      status: data.fields?.status?.name || "",
+      resolution: data.fields?.resolution?.name || null,
+      description: extractTextFromADF(data.fields?.description),
+    };
+  } catch (err) {
+    console.warn(`Could not fetch linked issue ${key}:`, err.message);
+    return null;
+  }
+}
+
+// GET against Bitbucket Cloud's public REST API through the allow-listed
+// egress domain. Works without credentials for public repositories.
+// Optional: set the encrypted Forge variable BITBUCKET_ACCESS_TOKEN
+// (forge variables set --encrypt BITBUCKET_ACCESS_TOKEN <token>) to read
+// private repos and get a much higher rate limit. NOTE: that token is
+// app-wide, so PR content it can read is visible to everyone who can open the
+// issue — only set it for repos you are happy to expose that way.
+async function bitbucketGet(url) {
+  const headers = { Accept: "application/json" };
+  const token = process.env.BITBUCKET_ACCESS_TOKEN;
+  if (token) headers.Authorization = `Bearer ${token}`;
+  return api.fetch(url, { headers });
+}
+
+// Fetches one pull request (+ its merge commit message when merged).
+// - 401/403/404 => null: private or missing; skipped entirely (AI results are
+//   cached and shared, so we never cite what we couldn't read as public).
+// - Other failures (rate limit, 5xx, network) => last cached copy, else null.
+// Results are cached in KVS because Bitbucket rate-limits anonymous calls
+// hard and this runs on every panel load.
+async function fetchBitbucketPullRequest(ref) {
+  const cacheKey = prCacheKey(ref);
+  let cachedEntry = null;
+  try {
+    cachedEntry = await kvs.get(cacheKey);
+  } catch (err) {
+    console.warn("Bitbucket PR cache read failed:", err.message);
+  }
+  if (isPrCacheFresh(cachedEntry)) return cachedEntry.pr;
+  if (isInaccessibleCacheFresh(cachedEntry)) return null;
+
+  try {
+    const res = await bitbucketGet(buildPrApiUrl(ref));
+    if (res.status === 401 || res.status === 403 || res.status === 404) {
+      console.warn(`Bitbucket PR ${ref.workspace}/${ref.repo}#${ref.id} not accessible (${res.status}); skipping`);
+      try {
+        await kvs.set(cacheKey, { fetchedAt: Date.now(), inaccessible: true });
+      } catch (err) {
+        console.warn("Bitbucket PR cache write failed:", err.message);
+      }
+      return null;
+    }
+    if (!res.ok) {
+      console.warn(`Bitbucket PR fetch returned ${res.status}`);
+      return cachedEntry?.pr ?? null;
+    }
+
+    const data = await res.json();
+
+    // The merge commit message often holds the real resolution reasoning.
+    let mergeMessage = "";
+    const hash = data?.merge_commit?.hash;
+    if (data?.state === "MERGED" && hash) {
+      try {
+        const commitRes = await bitbucketGet(buildCommitApiUrl(ref, hash));
+        if (commitRes.ok) mergeMessage = (await commitRes.json()).message || "";
+      } catch (err) {
+        console.warn("Bitbucket merge commit fetch failed:", err.message);
+      }
+    }
+
+    const pr = normalizePullRequest(ref, data, mergeMessage);
+    if (!pr) return null;
+    try {
+      await kvs.set(cacheKey, { fetchedAt: Date.now(), pr });
+    } catch (err) {
+      console.warn("Bitbucket PR cache write failed:", err.message);
+    }
+    return pr;
+  } catch (err) {
+    console.warn("Could not fetch Bitbucket PR:", err.message);
+    return cachedEntry?.pr ?? null;
+  }
+}
+
+// Helper to fetch all raw Jira issue details, comments, attachments, changelog, Confluence pages, linked issues, and Bitbucket PRs
 async function fetchIssueData(issueKey) {
   const issueRes = await safeRequestJira(
-    route`/rest/api/3/issue/${issueKey}?fields=summary,status,resolution,assignee,reporter,description,attachment&expand=changelog`,
+    route`/rest/api/3/issue/${issueKey}?fields=summary,status,resolution,assignee,reporter,description,attachment,issuelinks,parent,subtasks&expand=changelog`,
   );
   const issue = await issueRes.json();
 
@@ -449,6 +579,26 @@ async function fetchIssueData(issueKey) {
       .map(([pageId, url]) => fetchConfluencePageSummary(pageId, url)),
   );
 
+  // Parent, linked issues and subtasks come straight from the issue response;
+  // only their descriptions/resolutions need extra calls.
+  const linkedIssueRefs = collectLinkedIssueRefs(issue.fields);
+  const linkedIssues = (
+    await Promise.all(
+      linkedIssueRefs.map(async (ref) => {
+        const detail = await fetchLinkedIssueDetail(ref.key);
+        return detail?.inaccessible ? null : mergeLinkedIssueDetail(ref, detail);
+      }),
+    )
+  ).filter(Boolean);
+
+  // Bitbucket PRs: same detection pattern as Confluence — URLs pulled out of
+  // the ADF (rawConfluenceUrls holds every link/card URL from the description
+  // and comments) plus a regex scan of the plain text.
+  const prRefs = extractBitbucketPrRefs(rawConfluenceUrls, allText);
+  const pullRequests = (
+    await Promise.all(prRefs.map(fetchBitbucketPullRequest))
+  ).filter(Boolean);
+
   return {
     issue,
     title,
@@ -461,6 +611,8 @@ async function fetchIssueData(issueKey) {
     attachments,
     transitions,
     confluencePages,
+    linkedIssues,
+    pullRequests,
   };
 }
 
@@ -487,6 +639,8 @@ resolver.define("getIssueContext", async (req) => {
       attachments,
       transitions,
       confluencePages,
+      linkedIssues,
+      pullRequests,
     } = issueData;
 
     // The AI result stays exactly as-is until the user explicitly clicks
@@ -504,6 +658,8 @@ resolver.define("getIssueContext", async (req) => {
       attachments,
       transitions,
       confluencePages,
+      linkedIssues,
+      pullRequests,
     });
     const cached = await kvs.get(cacheKey);
     let aiResult;
@@ -542,7 +698,9 @@ resolver.define("getIssueContext", async (req) => {
         comments.length > 0 ||
         attachments.length > 0 ||
         transitions.length > 0 ||
-        confluencePages.length > 0;
+        confluencePages.length > 0 ||
+        linkedIssues.length > 0 ||
+        pullRequests.length > 0;
 
       if (!hasAnyContent) {
         aiResult = {
@@ -559,6 +717,8 @@ resolver.define("getIssueContext", async (req) => {
           attachments,
           transitions,
           confluencePages,
+          linkedIssues,
+          pullRequests,
           selection,
         });
         aiResult = await getAiSummary({
@@ -589,6 +749,8 @@ resolver.define("getIssueContext", async (req) => {
       attachments,
       transitions,
       confluencePages,
+      linkedIssues,
+      pullRequests,
       selection: appliedSelection,
     });
 
@@ -645,6 +807,8 @@ function buildSourceList({
   attachments = [],
   transitions = [],
   confluencePages = [],
+  linkedIssues = [],
+  pullRequests = [],
   selection,
 }) {
   const sources = [];
@@ -673,6 +837,19 @@ function buildSourceList({
         confluenceUrl: cp.url,
       });
     });
+  }
+
+  // Related tickets (parent, linked issues, subtasks) — same citation system
+  // as Confluence; the frontend opens them via linkedIssueKey.
+  if (selection.linkedIssues && linkedIssues.length > 0) {
+    sources.push(...buildLinkedIssueSources(linkedIssues));
+  }
+
+  // Pull requests linked from the ticket — their description and merge
+  // message often hold the actual fix reasoning. Frontend opens them via
+  // bitbucketPrUrl.
+  if (selection.bitbucket && pullRequests.length > 0) {
+    sources.push(...buildPullRequestSources(pullRequests));
   }
 
   if (selection.comments) {
@@ -935,7 +1112,9 @@ function buildPrompt({
     `- If resolved: summarize why and how it was resolved, citing root-cause and fix.`,
     `- If unresolved: summarize the current state of investigation — what was tried, what was ruled out, who last acted, what the blocker is, and recommended next action (grounded strictly in participants from ticket fields, comments, Confluence, or attachments).`,
     `- GROUNDED TEAM ROLES: People's names and roles can appear across ANY source — the issue description, Confluence documentation, comments, ticket assignee/reporter, or attachments. Attribute actions only to real participants from the sources — never invent fictional people.`,
-    `- EQUAL PRIORITY ACROSS ALL SOURCES: You MUST treat all source categories (Confluence documentation, Code/Log attachments, Comments, Description, Status history) with EQUAL weight. Do not favor comments over documentation or attachments over Confluence. Cross-cite across multiple different source types!`,
+    `- EQUAL PRIORITY ACROSS ALL SOURCES: You MUST treat all source categories (Confluence documentation, Linked issues, Bitbucket pull requests, Code/Log attachments, Comments, Description, Status history) with EQUAL weight. Do not favor comments over documentation or attachments over Confluence. Cross-cite across multiple different source types!`,
+    `- LINKED ISSUES describe OTHER tickets related to this one (parent, blockers, duplicates, subtasks). Use them for context such as what blocked this issue or what it duplicates, and name the ticket key when you cite one — never present another ticket's outcome as this ticket's own.`,
+    `- BITBUCKET PULL REQUESTS are code changes linked from the ticket. Their description and merge commit message often explain WHY the fix was made — cite them for the technical resolution and refer to them as "PR #<number>".`,
     `- Use a SINGLE "paragraph" block for simple, short explanations (most cases).`,
     `- Use a "bullets" block ONLY when the issue involved several distinct comments, sources, or a genuinely multi-step chain of events that is clearer as separate points. Don't force bullets when one or two sentences would do.`,
     `- You may mix one paragraph block followed by one bullets block if that reads best — but never more than 2 blocks total.`,
@@ -1033,6 +1212,8 @@ resolver.define("sendChatMessage", async (req) => {
       attachments,
       transitions,
       confluencePages,
+      linkedIssues,
+      pullRequests,
     } = issueData;
 
     const sources = buildSourceList({
@@ -1041,6 +1222,8 @@ resolver.define("sendChatMessage", async (req) => {
       attachments,
       transitions,
       confluencePages,
+      linkedIssues,
+      pullRequests,
       selection: DEFAULT_SELECTION,
     });
 

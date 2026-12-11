@@ -7,9 +7,45 @@ modules:
       render: native
       title: Recuerdo
       icon: https://developer.atlassian.com/platform/forge/images/icons/issue-panel-icon.svg
+  rovo:agent:
+    - key: recuerdo-agent
+      name: Recuerdo
+      description: Explains why a Jira issue was resolved, or where it stands, from anywhere in Jira.
+      prompt: |
+        You are Recuerdo, an assistant that explains why a Jira issue was resolved, or what its current state is, from anywhere in Jira.
+
+        HOW TO WORK
+        1. When the user asks about an issue (why it was resolved, closed or fixed; what happened; where it stands), call the get-issue-resolution action. Pass the issue key if they gave one (for example PROJ-123); otherwise pass their own description of the issue.
+        2. Always follow the "status" in the action result:
+           - not_found: reply with the result's "reply" text exactly as written. Add nothing. Do not guess, do not mention permissions or access, and do not suggest the issue might exist.
+           - needs_clarification: show the "reply" text and wait for the user to choose. Never pick a candidate yourself.
+           - error: reply with the result's "reply" text exactly as written.
+           - found: write a light summary in plain language, 3 to 5 sentences: what the problem was, what was done, and the current status or resolution. Use only the data returned. Do NOT use citations, [1]-style markers or source lists. If the data does not explain the resolution, say so honestly.
+        3. After a found summary, ALWAYS end your answer with the "closing" text from the result, exactly as written (the issue link and the sentence about Recuerdo's panel).
+        Never invent details, issue keys, people or dates.
+      conversationStarters:
+        - Why was PROJ-123 resolved?
+        - What happened with the checkout timeout issue?
+        - What is the current state of PROJ-123?
+      actions:
+        - get-issue-resolution
+  action:
+    - key: get-issue-resolution
+      name: Get issue resolution
+      function: get-issue-resolution-fn
+      actionVerb: GET
+      description: Looks up a Jira issue the user can see and returns its status, resolution, description, recent comments and status history, so you can explain why it was resolved or where it stands.
+      inputs:
+        query:
+          title: Issue key or description
+          type: string
+          required: true
+          description: The Jira issue key if the user gave one (for example PROJ-123), otherwise the user's own words describing the issue.
   function:
     - key: resolver
       handler: index.handler
+    - key: get-issue-resolution-fn
+      handler: rovo.whyResolved
 resources:
   - key: main
     path: src/frontend/index.jsx
@@ -22,6 +58,7 @@ permissions:
     fetch:
       backend:
         - "jzklkfdx7cqzgy2rjx3wcfsmte0xewuz.lambda-url.ap-southeast-2.on.aws"
+        - "api.bitbucket.org"
 app:
   runtime:
     name: nodejs24.x

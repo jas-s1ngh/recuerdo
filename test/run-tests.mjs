@@ -288,6 +288,18 @@ async function runAllTests() {
     }
   }
 
+  async function testAsync(name, fn) {
+    try {
+      await fn();
+      console.log(`  ✓ ${name}`);
+      passed++;
+    } catch (err) {
+      console.error(`  ✗ ${name}`);
+      console.error(`    ${err.message}`);
+      failed++;
+    }
+  }
+
   // --- Suite 1: Fingerprint hashing & change detection ---
   console.log("Suite 1: Content Fingerprinting & Cache Invalidation");
   const baseIssue = {
@@ -587,6 +599,412 @@ async function runAllTests() {
     assert.equal(allCitations.find((c) => c.marker === 1)?.reason, "Bug found in code");
     assert.equal(allCitations.find((c) => c.marker === 2)?.reason, "Deployed in build 881");
     assert.equal(allCitations.find((c) => c.marker === 3), undefined);
+  });
+
+  // --- Suite 8: Linked issues as a citable source (real module, not a copy) ---
+  console.log("\nSuite 8: Linked Issues Source");
+  const li = await import("../src/lib/linkedIssues.js");
+
+  const issueFields = {
+    parent: { key: "PROJ-1", fields: { summary: "Checkout epic", status: { name: "In Progress" }, issuetype: { name: "Epic" } } },
+    issuelinks: [
+      { type: { name: "Blocks", inward: "is blocked by", outward: "blocks" }, outwardIssue: { key: "PROJ-20", fields: { summary: "Release gate", status: { name: "To Do" } } } },
+      { type: { name: "Blocks", inward: "is blocked by", outward: "blocks" }, inwardIssue: { key: "PROJ-30", fields: { summary: "DB migration", status: { name: "Done" } } } },
+    ],
+    subtasks: [{ key: "PROJ-5", fields: { summary: "Write tests", status: { name: "Done" } } }],
+  };
+
+  test("collects parent, links and subtasks in that order", () => {
+    const refs = li.collectLinkedIssueRefs(issueFields);
+    assert.deepEqual(refs.map((r) => r.key), ["PROJ-1", "PROJ-20", "PROJ-30", "PROJ-5"]);
+  });
+
+  test("phrases link direction from this issue's point of view", () => {
+    const refs = li.collectLinkedIssueRefs(issueFields);
+    const byKey = Object.fromEntries(refs.map((r) => [r.key, r.relation]));
+    assert.equal(byKey["PROJ-1"], "has parent");
+    assert.equal(byKey["PROJ-20"], "blocks");
+    assert.equal(byKey["PROJ-30"], "is blocked by");
+    assert.equal(byKey["PROJ-5"], "has subtask");
+  });
+
+  test("de-duplicates an issue that is both linked and a subtask", () => {
+    const refs = li.collectLinkedIssueRefs({
+      issuelinks: [{ type: { outward: "relates to" }, outwardIssue: { key: "A-1", fields: { summary: "x" } } }],
+      subtasks: [{ key: "A-1", fields: { summary: "x" } }],
+    });
+    assert.equal(refs.length, 1);
+  });
+
+  test("caps the number of related issues", () => {
+    const many = { subtasks: Array.from({ length: 12 }, (_, i) => ({ key: `S-${i}`, fields: { summary: "s" } })) };
+    assert.equal(li.collectLinkedIssueRefs(many).length, li.MAX_LINKED_ISSUES);
+  });
+
+  test("tolerates missing or malformed link data", () => {
+    assert.deepEqual(li.collectLinkedIssueRefs(undefined), []);
+    assert.deepEqual(li.collectLinkedIssueRefs({}), []);
+    assert.deepEqual(li.collectLinkedIssueRefs({ parent: {}, issuelinks: [null, {}, { type: {} }], subtasks: [{ fields: {} }] }), []);
+  });
+
+  test("falls back to inline summary/status when the detail fetch fails", () => {
+    const ref = li.collectLinkedIssueRefs(issueFields)[1];
+    const merged = li.mergeLinkedIssueDetail(ref, null);
+    assert.equal(merged.summary, "Release gate");
+    assert.equal(merged.status, "To Do");
+    assert.equal(merged.description, "");
+  });
+
+  test("builds citable sources with key-based Jira click-through", () => {
+    const ref = li.collectLinkedIssueRefs(issueFields)[2];
+    const merged = li.mergeLinkedIssueDetail(ref, { summary: "DB migration", status: "Done", resolution: "Fixed", description: "Moved pool config to v2." });
+    const [src] = li.buildLinkedIssueSources([merged]);
+    assert.equal(src.type, "linkedIssue");
+    assert.equal(src.linkedIssueKey, "PROJ-30");
+    assert.equal(src.label, "Linked issue 1 — PROJ-30 (is blocked by)");
+    assert.ok(src.text.startsWith('This issue is blocked by PROJ-30 "DB migration".'));
+    assert.ok(src.text.includes("Resolution: Fixed"));
+    assert.ok(src.text.includes("Moved pool config to v2."));
+    assert.equal(src.commentId, null);
+    assert.equal(src.confluenceUrl, null);
+  });
+
+  test("truncates very long linked-issue descriptions", () => {
+    const merged = li.mergeLinkedIssueDetail(
+      { key: "X-1", relation: "relates to", summary: "s", status: "", issueType: "" },
+      { description: "a".repeat(5000) },
+    );
+    const text = li.buildLinkedIssueText(merged);
+    assert.ok(text.length < 900);
+    assert.ok(text.includes("truncated"));
+  });
+
+  test("fingerprint part changes when a related issue's status changes", () => {
+    const base = li.mergeLinkedIssueDetail(li.collectLinkedIssueRefs(issueFields)[1], null);
+    const changed = { ...base, status: "Done" };
+    assert.notEqual(li.linkedIssueFingerprintPart(base), li.linkedIssueFingerprintPart(changed));
+    assert.equal(li.linkedIssueFingerprintPart(base), li.linkedIssueFingerprintPart({ ...base }));
+  });
+
+  // --- Suite 9: Bitbucket PRs as a citable source (real module, not a copy) ---
+  console.log("\nSuite 9: Bitbucket PR Source");
+  const bb = await import("../src/lib/bitbucketPRs.js");
+
+  test("parses standard and suffixed Bitbucket PR URLs", () => {
+    assert.deepEqual(bb.parseBitbucketPrUrl("https://bitbucket.org/acme/shop/pull-requests/42"), { workspace: "acme", repo: "shop", id: 42 });
+    assert.deepEqual(bb.parseBitbucketPrUrl("https://bitbucket.org/acme/shop/pull-requests/42/overview?x=1"), { workspace: "acme", repo: "shop", id: 42 });
+    assert.deepEqual(bb.parseBitbucketPrUrl("https://www.bitbucket.org/acme/my.repo-1/pull-requests/7#comment-1"), { workspace: "acme", repo: "my.repo-1", id: 7 });
+  });
+
+  test("rejects non-PR and look-alike URLs", () => {
+    assert.equal(bb.parseBitbucketPrUrl("https://bitbucket.org/acme/shop/src/main"), null);
+    assert.equal(bb.parseBitbucketPrUrl("https://bitbucket.org/acme/shop/pull-requests/abc"), null);
+    assert.equal(bb.parseBitbucketPrUrl("https://bitbucket.org.evil.com/acme/shop/pull-requests/1"), null);
+    assert.equal(bb.parseBitbucketPrUrl("https://evil.com/bitbucket.org/acme/shop/pull-requests/1"), null);
+    assert.equal(bb.parseBitbucketPrUrl("javascript:alert(1)"), null);
+    assert.equal(bb.parseBitbucketPrUrl(undefined), null);
+  });
+
+  test("extracts PR refs from ADF URLs and free text, de-duplicated and capped", () => {
+    const refs = bb.extractBitbucketPrRefs(
+      ["https://bitbucket.org/acme/shop/pull-requests/1", "https://example.com/x"],
+      "Fixed in https://bitbucket.org/acme/shop/pull-requests/2). Also (https://bitbucket.org/ACME/shop/pull-requests/1) and https://bitbucket.org/acme/api/pull-requests/9 and https://bitbucket.org/acme/api/pull-requests/10",
+    );
+    assert.deepEqual(refs.map((r) => `${r.repo}#${r.id}`), ["shop#1", "shop#2", "api#9"]);
+    assert.equal(refs.length, bb.MAX_BITBUCKET_PRS);
+  });
+
+  test("builds API URLs from parsed parts only", () => {
+    const ref = { workspace: "acme", repo: "shop", id: 42 };
+    assert.equal(bb.buildPrApiUrl(ref), "https://api.bitbucket.org/2.0/repositories/acme/shop/pullrequests/42");
+    assert.equal(bb.buildCommitApiUrl(ref, "abc123"), "https://api.bitbucket.org/2.0/repositories/acme/shop/commit/abc123");
+    assert.equal(bb.buildPrWebUrl(ref), "https://bitbucket.org/acme/shop/pull-requests/42");
+  });
+
+  test("normalizes a merged PR and includes merge message in the source text", () => {
+    const ref = { workspace: "acme", repo: "shop", id: 42 };
+    const pr = bb.normalizePullRequest(ref, {
+      title: "Raise DB pool size", state: "MERGED", description: "Pool exhaustion caused checkout timeouts.",
+      author: { display_name: "Asha" }, source: { branch: { name: "fix/pool" } }, destination: { branch: { name: "main" } },
+      merge_commit: { hash: "abc123" },
+    }, "Merged in fix/pool (pull request #42)\n\nRaise DB pool size");
+    const [src] = bb.buildPullRequestSources([pr]);
+    assert.equal(src.type, "bitbucketPr");
+    assert.equal(src.label, "Bitbucket PR 1 — acme/shop#42");
+    assert.equal(src.bitbucketPrUrl, "https://bitbucket.org/acme/shop/pull-requests/42");
+    assert.ok(src.text.includes("State: MERGED"));
+    assert.ok(src.text.includes("Branch: fix/pool -> main"));
+    assert.ok(src.text.includes("Pool exhaustion caused checkout timeouts."));
+    assert.ok(src.text.includes("Merge commit message:"));
+    assert.equal(src.confluenceUrl, null);
+    assert.equal(src.linkedIssueKey, null);
+  });
+
+  test("normalizePullRequest rejects non-PR payloads and truncates long text", () => {
+    const ref = { workspace: "a", repo: "b", id: 1 };
+    assert.equal(bb.normalizePullRequest(ref, null), null);
+    assert.equal(bb.normalizePullRequest(ref, { error: {} }), null);
+    const pr = bb.normalizePullRequest(ref, { title: "t", description: "x".repeat(5000) });
+    assert.ok(bb.buildPullRequestText(pr).length < 1500);
+    assert.ok(bb.buildPullRequestText(pr).includes("truncated"));
+  });
+
+  test("PR cache: merged is always fresh, open expires, junk is stale", () => {
+    const now = 1_000_000_000;
+    assert.equal(bb.isPrCacheFresh({ fetchedAt: 0, pr: { state: "MERGED" } }, now), true);
+    assert.equal(bb.isPrCacheFresh({ fetchedAt: now - 60_000, pr: { state: "OPEN" } }, now), true);
+    assert.equal(bb.isPrCacheFresh({ fetchedAt: now - bb.OPEN_PR_CACHE_MS - 1, pr: { state: "OPEN" } }, now), false);
+    assert.equal(bb.isPrCacheFresh(undefined, now), false);
+    assert.equal(bb.isPrCacheFresh({ pr: { state: "MERGED" } }, now), false);
+  });
+
+  test("inaccessible-PR cache is short-lived and never serves a PR", () => {
+    const now = 1_000_000_000;
+    assert.equal(bb.isInaccessibleCacheFresh({ fetchedAt: now - 1000, inaccessible: true }, now), true);
+    assert.equal(bb.isInaccessibleCacheFresh({ fetchedAt: now - bb.OPEN_PR_CACHE_MS - 1, inaccessible: true }, now), false);
+    assert.equal(bb.isInaccessibleCacheFresh({ fetchedAt: now, pr: { state: "MERGED" } }, now), false);
+    assert.equal(bb.isPrCacheFresh({ fetchedAt: now, inaccessible: true }, now), false);
+  });
+
+  test("cache key only uses characters Forge KVS allows", () => {
+    const key = bb.prCacheKey({ workspace: "{1a2b-uuid}", repo: "My.Repo", id: 5 });
+    assert.match(key, /^[a-zA-Z0-9:._#-]+$/);
+    assert.equal(bb.prCacheKey({ workspace: "Acme", repo: "Shop", id: 5 }), bb.prCacheKey({ workspace: "acme", repo: "shop", id: 5 }));
+  });
+
+  test("fingerprint part changes when PR state changes", () => {
+    const ref = { workspace: "a", repo: "b", id: 1 };
+    const open = bb.normalizePullRequest(ref, { title: "t", state: "OPEN" });
+    const merged = bb.normalizePullRequest(ref, { title: "t", state: "MERGED" });
+    assert.notEqual(bb.pullRequestFingerprintPart(open), bb.pullRequestFingerprintPart(merged));
+  });
+
+  // --- Suite 10: Scheduled health check (runs the exact code from the CFN template) ---
+  console.log("\nSuite 10: Health Check Lambda");
+  const { readFileSync } = await import("node:fs");
+  const templateText = readFileSync(new URL("../infra/health-check/template.yaml", import.meta.url), "utf8");
+  const zipMatch = templateText.match(/ZipFile: \|\r?\n((?: {10}.*\r?\n|\r?\n)+)/);
+  assert.ok(zipMatch, "ZipFile block found in template");
+  const hcCode = zipMatch[1].split(/\r?\n/).map((l) => l.slice(10)).join("\n");
+  assert.ok(hcCode.length < 4096, "inline code fits CloudFormation's 4096-char limit");
+
+  async function runHealthCheck(fetchImpl) {
+    const published = [];
+    const fakeRequire = () => ({
+      SNSClient: class { async send(cmd) { published.push(cmd.input); } },
+      PublishCommand: class { constructor(input) { this.input = input; } },
+    });
+    const fakeProcess = { env: { PROXY_URL: "https://proxy.test/", SHARED_SECRET: "s3", PRIMARY_MODEL: "deepseek.v3.2", TOPIC_ARN: "arn:topic" } };
+    const exportsObj = {};
+    new Function("require", "process", "fetch", "exports", hcCode)(fakeRequire, fakeProcess, fetchImpl, exportsObj);
+    const result = await exportsObj.handler();
+    return { result, published };
+  }
+  const respond = (status, body) => async () => ({ status, text: async () => (typeof body === "string" ? body : JSON.stringify(body)) });
+
+  await testAsync("healthy on primary model sends nothing", async () => {
+    const { result, published } = await runHealthCheck(respond(200, { ok: true, model: "deepseek.v3.2" }));
+    assert.equal(result.ok, true);
+    assert.equal(published.length, 0);
+  });
+
+  await testAsync("served by a fallback model sends a WARNING", async () => {
+    const { result, published } = await runHealthCheck(respond(200, { ok: true, model: "deepseek.v3.1" }));
+    assert.equal(result.ok, false);
+    assert.equal(result.degraded, true);
+    assert.equal(published.length, 1);
+    assert.ok(published[0].Subject.includes("WARNING"));
+    assert.ok(published[0].Subject.includes("deepseek.v3.1"));
+    assert.ok(published[0].Message.includes("IST"));
+  });
+
+  await testAsync("502 from the proxy sends an ALERT listing per-model failures", async () => {
+    const { published } = await runHealthCheck(respond(502, { error: "AI call failed", details: ["deepseek.v3.2: HTTP 404: model not found", "qwen.qwen3-235b-a22b-2507: timed out"] }));
+    assert.equal(published.length, 1);
+    assert.ok(published[0].Subject.includes("DOWN"));
+    assert.ok(published[0].Message.includes("deepseek.v3.2: HTTP 404"));
+    assert.ok(published[0].Message.includes("qwen.qwen3-235b-a22b-2507: timed out"));
+  });
+
+  await testAsync("401 explains the shared-secret mismatch", async () => {
+    const { published } = await runHealthCheck(respond(401, { error: "Unauthorized" }));
+    assert.ok(published[0].Message.includes("shared secret mismatch"));
+  });
+
+  await testAsync("network error and non-JSON error pages both alert", async () => {
+    let r = await runHealthCheck(async () => { throw new Error("getaddrinfo ENOTFOUND"); });
+    assert.equal(r.published.length, 1);
+    assert.ok(r.published[0].Message.includes("ENOTFOUND"));
+    r = await runHealthCheck(respond(503, "<html>Service Unavailable</html>"));
+    assert.equal(r.published.length, 1);
+    assert.ok(r.published[0].Message.includes("Service Unavailable"));
+  });
+
+  await testAsync("a 200 without ok:true is treated as a failure", async () => {
+    const { published } = await runHealthCheck(respond(200, { reply: "something else" }));
+    assert.equal(published.length, 1);
+    assert.ok(published[0].Subject.includes("DOWN"));
+  });
+
+  await testAsync("schedules are 07:00 and 19:00 in Asia/Kolkata", () => {
+    assert.ok(templateText.includes('ScheduleExpression: "cron(0 7 * * ? *)"'));
+    assert.ok(templateText.includes('ScheduleExpression: "cron(0 19 * * ? *)"'));
+    assert.equal((templateText.match(/ScheduleExpressionTimezone: Asia\/Kolkata/g) || []).length, 2);
+  });
+
+  // --- Suite 11: Rovo agent (real module; Jira is a fake, asUser-only) ---
+  console.log("\nSuite 11: Rovo Agent");
+  const rv = await import("../src/lib/rovoAgent.js");
+  const rovoWiring = readFileSync(new URL("../src/rovo.js", import.meta.url), "utf8");
+  const rovoLogic = readFileSync(new URL("../src/lib/rovoAgent.js", import.meta.url), "utf8");
+  // Normalise Windows (CRLF) checkouts so line-based assertions behave the same everywhere.
+  const manifestText = readFileSync(new URL("../manifest.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+
+  // Fake Jira: `routes` maps a path prefix to { status, body }. Every call is recorded.
+  function makeRovo(routes) {
+    const calls = [];
+    const route = (strings, ...vals) => strings.reduce((a, c, i) => a + c + (i < vals.length ? encodeURIComponent(vals[i]) : ""), "");
+    const requestJira = async (path) => {
+      calls.push(path);
+      const hit = Object.entries(routes).find(([prefix]) => path.startsWith(prefix));
+      const { status = 200, body = {} } = hit ? hit[1] : { status: 404 };
+      return { status, ok: status >= 200 && status < 300, json: async () => body };
+    };
+    return { run: rv.createWhyResolved({ requestJira, route }), calls };
+  }
+  const SITE = "https://acme.atlassian.net";
+  const adf = (t) => ({ type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text: t }] }] });
+  const fullIssue = {
+    key: "PROJ-7", self: `${SITE}/rest/api/3/issue/10007`,
+    fields: { summary: "Checkout times out", status: { name: "Done" }, resolution: { name: "Fixed" }, assignee: { displayName: "Asha" }, reporter: { displayName: "Ben" }, issuetype: { name: "Bug" },
+      description: adf("Checkout times out under load."),
+      issuelinks: [{ type: { inward: "is blocked by", outward: "blocks" }, inwardIssue: { key: "PROJ-3", fields: { summary: "DB migration", status: { name: "Done" } } } }] },
+    changelog: { histories: [{ created: "2026-12-01T10:00:00.000+0000", author: { displayName: "Asha" }, items: [{ field: "status", fromString: "In Progress", toString: "Done" }, { field: "priority", fromString: "Low", toString: "High" }] }] },
+  };
+
+  test("extracts issue keys from natural language", () => {
+    assert.equal(rv.extractIssueKey("Why was PROJ-123 resolved?"), "PROJ-123");
+    assert.equal(rv.extractIssueKey("what happened to rjd-2 please"), "RJD-2");
+    assert.equal(rv.extractIssueKey("the checkout timeout issue"), null);
+    assert.equal(rv.extractIssueKey(""), null);
+  });
+
+  test("on-screen issue is used only when the user says 'this'; a typed key always wins", () => {
+    assert.equal(rv.resolveIssueKey("why was this resolved?", "PROJ-1"), "PROJ-1");
+    assert.equal(rv.resolveIssueKey("why was PROJ-9 resolved?", "PROJ-1"), "PROJ-9");
+    assert.equal(rv.resolveIssueKey("the checkout timeout issue", "PROJ-1"), null);
+    assert.equal(rv.resolveIssueKey("why was this resolved?", null), null);
+  });
+
+  test("reads the current issue from Rovo context in each shape", () => {
+    assert.equal(rv.issueKeyFromContext({ jira: { url: "https://x.atlassian.net/browse/FAA-1" } }), "FAA-1");
+    assert.equal(rv.issueKeyFromContext({ jira: { issueKey: "faa-2" } }), "FAA-2");
+    assert.equal(rv.issueKeyFromContext({ jira: { issueKey: 3, projectKey: "FAA" } }), "FAA-3");
+    assert.equal(rv.issueKeyFromContext({}), null);
+  });
+
+  test("search JQL drops filler words and cannot be injected into", () => {
+    assert.equal(rv.buildSearchJql("why was the checkout timeout issue resolved?"), 'text ~ "checkout timeout" ORDER BY updated DESC');
+    assert.equal(rv.buildSearchJql("why was it resolved"), null);
+    const evil = rv.buildSearchJql('x" OR project = SECRET ORDER BY created --\\');
+    assert.match(evil, /^text ~ "[^"\\]*" ORDER BY updated DESC$/);
+    assert.ok(rv.buildSearchJql("a".repeat(500)).length < 150);
+  });
+
+  await testAsync("missing issue and no-permission issue return IDENTICAL results", async () => {
+    const missing = await makeRovo({ "/rest/api/3/issue/NOPE-1": { status: 404 } }).run({ query: "NOPE-1" });
+    const forbidden = await makeRovo({ "/rest/api/3/issue/SEC-9": { status: 403 } }).run({ query: "SEC-9" });
+    const hidden404 = await makeRovo({ "/rest/api/3/issue/SEC-9": { status: 404 } }).run({ query: "SEC-9" });
+    assert.deepEqual(missing, forbidden);
+    assert.deepEqual(missing, hidden404);
+    assert.equal(missing.status, "not_found");
+    assert.equal(missing.reply, "I couldn't find an issue matching that — check the key or try describing it differently.");
+    assert.ok(!/permission|access|exist/i.test(JSON.stringify(missing).replace(/Reply with .reply. exactly/, "")), "no permission/existence wording");
+  });
+
+  await testAsync("found issue: light summary data, issue link and the Recuerdo closing line", async () => {
+    const { run } = makeRovo({
+      "/rest/api/3/issue/PROJ-7/comment": { body: { comments: [{ author: { displayName: "Ben" }, created: "2026-12-02T09:00:00.000+0000", body: adf("Raised the pool size to 50.") }] } },
+      "/rest/api/3/issue/PROJ-7": { body: fullIssue },
+    });
+    const r = await run({ query: "Why was PROJ-7 resolved?" });
+    assert.equal(r.status, "found");
+    assert.equal(r.issueUrl, `${SITE}/browse/PROJ-7`);
+    assert.equal(r.closing, `Issue: ${SITE}/browse/PROJ-7\nOpen the issue to see verified sources and citations in Recuerdo's panel.`);
+    assert.equal(r.issue.resolution, "Fixed");
+    assert.equal(r.issue.description, "Checkout times out under load.");
+    assert.deepEqual(r.issue.statusHistory.map((h) => `${h.from}->${h.to}`), ["In Progress->Done"]);
+    assert.equal(r.issue.recentComments[0].text, "Raised the pool size to 50.");
+    assert.equal(r.issue.related[0].key, "PROJ-3");
+    assert.ok(!("citations" in r), "no citation machinery in the Rovo surface");
+  });
+
+  await testAsync("a failing comment fetch does not break the answer", async () => {
+    const { run } = makeRovo({ "/rest/api/3/issue/PROJ-7/comment": { status: 500 }, "/rest/api/3/issue/PROJ-7": { body: fullIssue } });
+    const r = await run({ query: "PROJ-7" });
+    assert.equal(r.status, "found");
+    assert.deepEqual(r.issue.recentComments, []);
+  });
+
+  await testAsync("site URL falls back to context, then serverInfo, when self is the API gateway", async () => {
+    const gw = { ...fullIssue, self: "https://api.atlassian.com/ex/jira/abc/rest/api/3/issue/10007" };
+    let r = await makeRovo({ "/rest/api/3/issue/PROJ-7": { body: gw } }).run({ query: "PROJ-7", context: { jira: { url: `${SITE}/browse/PROJ-7` } } });
+    assert.equal(r.issueUrl, `${SITE}/browse/PROJ-7`);
+    r = await makeRovo({ "/rest/api/3/issue/PROJ-7": { body: gw }, "/rest/api/3/serverInfo": { body: { baseUrl: SITE } } }).run({ query: "PROJ-7" });
+    assert.equal(r.issueUrl, `${SITE}/browse/PROJ-7`);
+  });
+
+  await testAsync("no key: lists candidates and asks the user to choose (even for one match)", async () => {
+    const three = { issues: [1, 2, 3].map((n) => ({ key: `PROJ-${n}`, fields: { summary: `Checkout bug ${n}`, status: { name: "Done" } } })) };
+    let { run, calls } = makeRovo({ "/rest/api/3/search/jql": { body: three } });
+    let r = await run({ query: "the checkout timeout issue" });
+    assert.equal(r.status, "needs_clarification");
+    assert.equal(r.candidates.length, 3);
+    assert.ok(r.reply.includes("PROJ-2 — Checkout bug 2 (Done)"));
+    assert.ok(r.reply.includes("Which one do you mean?"));
+    assert.ok(calls.every((c) => !c.includes("/rest/api/3/issue/")), "never fetched an issue without a key");
+
+    ({ run } = makeRovo({ "/rest/api/3/search/jql": { body: { issues: [three.issues[0]] } } }));
+    r = await run({ query: "the checkout timeout issue" });
+    assert.equal(r.status, "needs_clarification");
+    assert.ok(r.reply.startsWith("I found one issue that could match"));
+  });
+
+  await testAsync("no matches, and a vague query, behave correctly", async () => {
+    const none = await makeRovo({ "/rest/api/3/search/jql": { body: { issues: [] } } }).run({ query: "the checkout timeout issue" });
+    assert.deepEqual(none, await makeRovo({}).run({ query: "NOPE-1" }));
+    const vague = await makeRovo({}).run({ query: "why was it resolved" });
+    assert.equal(vague.status, "needs_clarification");
+    assert.deepEqual(vague.candidates, []);
+  });
+
+  await testAsync("infrastructure failures give a temporary-error reply, never a permission message", async () => {
+    let r = await makeRovo({ "/rest/api/3/issue/PROJ-7": { status: 503 } }).run({ query: "PROJ-7" });
+    assert.equal(r.status, "error");
+    const boom = rv.createWhyResolved({ requestJira: async () => { throw new Error("network down"); }, route: (s) => s.join("") });
+    r = await boom({ query: "PROJ-7" });
+    assert.equal(r.status, "error");
+  });
+
+  test("SECURITY: Rovo code uses asUser() and never asApp()", () => {
+    // Scan executable code only, so comments can still document the rule.
+    const code = (src) => src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+    assert.ok(code(rovoWiring).includes("asUser()"), "wiring uses asUser()");
+    assert.ok(!/asApp/.test(code(rovoWiring)), "no asApp in src/rovo.js");
+    assert.ok(!/asApp/.test(code(rovoLogic)), "no asApp in src/lib/rovoAgent.js");
+    assert.ok(!/safeRequestJira/.test(code(rovoWiring) + code(rovoLogic)), "must not reuse the panel's asApp-fallback helper");
+    // Prove the guard itself works: it must catch a real violation.
+    assert.ok(/asApp/.test(code("const r = api.asApp().requestJira(p); // fine")), "guard detects asApp in code");
+    assert.ok(!/asApp/.test(code("// never asApp()\nconst r = api.asUser().requestJira(p);")), "guard ignores comments");
+  });
+
+  test("manifest wires agent -> action -> function, and leaves the panel key alone", () => {
+    assert.ok(manifestText.includes("rovo:agent:"));
+    assert.ok(manifestText.includes("- get-issue-resolution\n"));
+    assert.ok(manifestText.includes("function: get-issue-resolution-fn"));
+    assert.ok(manifestText.includes("handler: rovo.whyResolved"));
+    assert.ok(manifestText.includes("key: recuerdo-hello-world-issue-panel"));
+    assert.ok(manifestText.includes("handler: index.handler"));
   });
 
   console.log(`\n================ TEST SUMMARY ================`);

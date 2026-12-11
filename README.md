@@ -1,10 +1,10 @@
 # Recuerdo — AI Decision Intelligence for Jira
 
-> **Hackathon Edition** | Built on Atlassian Forge Cloud & AWS Bedrock Mantle
+> **Atlassian Codegeist 2026** | Built on Atlassian Forge Cloud & AWS Bedrock Mantle
 
-**Recuerdo** ("Memory") is a native Atlassian Forge app that brings transparent, cited AI decision intelligence directly to Jira issue panels. When an engineer, product manager, or support lead opens a resolved or in-progress issue, Recuerdo answers the critical question: ***"Why was this decision made?"***
+**Recuerdo** ("Memory") is a native Atlassian Forge app that brings transparent, cited AI decision intelligence directly to Jira. When an engineer, product manager, or support lead opens a resolved or in-progress issue, Recuerdo answers the critical question: ***"Why was this decision made?"***
 
-Instead of skimming 40 comments, digging through attachments, or hunting for linked Confluence RFCs, Recuerdo synthesizes the resolution in seconds with clickable, color-coded inline citations.
+Instead of skimming 40 comments, digging through attachments, or hunting for linked Confluence RFCs and pull requests, Recuerdo synthesizes the resolution in seconds with clickable, color-coded inline citations — in the **issue panel**, and as a **Rovo agent** you can ask from anywhere in Jira.
 
 ---
 
@@ -12,29 +12,40 @@ Instead of skimming 40 comments, digging through attachments, or hunting for lin
 
 ```mermaid
 flowchart TD
-    subgraph Atlassian Cloud ["Atlassian Cloud (Jira & Confluence)"]
+    subgraph ATL ["Atlassian Cloud (Jira & Confluence)"]
         UI["Recuerdo Issue Panel (@forge/react UI Kit)"]
+        Rovo["Rovo Agent 'Recuerdo' (asUser only)"]
         Resolver["Forge Backend Resolver (Node.js 24)"]
         KVS[("Forge Key-Value Storage (KVS)")]
-        JiraAPI["Jira REST API v3 (ADF, Attachments, Changelog)"]
-        ConfAPI["Confluence REST API (Linked Documents)"]
+        JiraAPI["Jira REST API v3 (issue, comments, changelog, links)"]
+        ConfAPI["Confluence REST API (linked pages)"]
     end
 
-    subgraph AWS Cloud ["AWS Cloud Infrastructure"]
-        Lambda["Lambda Proxy (recuerdo-bedrock-proxy)<br>512MB RAM | Sydney (ap-southeast-2)"]
-        Mantle["AWS Bedrock Mantle (us-east-1)<br>bedrock-mantle.us-east-1.api.aws"]
-        DS["DeepSeek V3 (deepseek.v3-v1:0)<br>[Primary Model]"]
-        Qwen["Qwen 3 235B (qwen.qwen3-235b-a22b-2507-v1:0)<br>[Secondary Fallback]"]
+    subgraph BBC ["Bitbucket Cloud"]
+        BB["Bitbucket REST API (pull requests)"]
+    end
+
+    subgraph AWS ["AWS Cloud (ap-southeast-2)"]
+        Lambda["Lambda Proxy (recuerdo-bedrock-proxy)"]
+        HC["Health check Lambda (07:00 and 19:00 IST) + SNS email alerts"]
+        Mantle["AWS Bedrock Mantle (us-east-1)"]
+        DS["DeepSeek V3.2 (deepseek.v3.2) - primary"]
+        DS1["DeepSeek V3.1 (deepseek.v3.1) - secondary"]
+        Qwen["Qwen3 235B (qwen.qwen3-235b-a22b-2507) - tertiary"]
     end
 
     UI <-->|"invoke('getIssueContext')"| Resolver
-    Resolver <-->|"api.asUser().requestJira()"| JiraAPI
-    Resolver <-->|"api.asUser().requestConfluence()"| ConfAPI
-    Resolver <-->|"Cache & Content Fingerprints"| KVS
+    Resolver <-->|"requestJira"| JiraAPI
+    Resolver <-->|"requestConfluence"| ConfAPI
+    Resolver <-->|"Cache and content fingerprints"| KVS
+    Resolver -->|"HTTPS GET (public PRs)"| BB
+    Rovo -->|"api.asUser().requestJira()"| JiraAPI
     Resolver -->|"HTTPS POST (x-recuerdo-secret)"| Lambda
-    Lambda -->|"AWS SigV4 Signed Request"| Mantle
+    HC -->|"mode: health"| Lambda
+    Lambda -->|"AWS SigV4 signed request"| Mantle
     Mantle --> DS
-    Mantle -.->|Fallback| Qwen
+    Mantle -.->|"if unavailable"| DS1
+    Mantle -.->|"if unavailable"| Qwen
 ```
 
 ---
@@ -42,37 +53,53 @@ flowchart TD
 ## ✨ Key Features & Innovations
 
 ### 1. Multi-Source Ingestion & Analysis
-Recuerdo does not rely on comments alone. It correlates 5 distinct data streams:
+Recuerdo does not rely on comments alone. It correlates 7 distinct data streams:
 - 🟢 **Issue Description:** Initial problem statement and bug reports.
 - 🔵 **Comments:** Engineer discussion, investigation notes, and debate.
 - 🟠 **Attachments:** Uploaded logs, configuration diffs, and screenshot evidence.
 - 🟣 **Status Changelog:** Exact timestamps and author transitions (e.g. who transitioned to *Fixed* or *Done* and when).
 - 🐬 **Confluence Pages:** Automatically detects linked Confluence architecture specs and RFCs, retrieving clean text summaries via the Confluence REST API.
+- 🔗 **Linked Issues:** Pulls in the parent, linked issues (blocks, duplicates, relates to…) and subtasks the viewer is allowed to see, including their status, resolution and description, so decisions made on related tickets can be cited too.
+- 🔀 **Bitbucket Pull Requests:** Detects Bitbucket Cloud PR links in the description and comments and cites the PR's title, description and merge commit message. Public repos work out of the box; for private repos set the encrypted Forge variable `BITBUCKET_ACCESS_TOKEN` (note: it is app-wide, so use it only for repos you are happy to expose to everyone who can open the issue).
 
 ### 2. Interactive Inline Citation Pills
 Every factual claim generated by the AI is tagged with a color-coded citation pill (e.g., `[1]`, `[2]`).
 - **Adjacent Marker Merging:** Consecutive markers like `[1][2]` automatically merge into a single compound badge to avoid UI clutter.
-- **Deep-Linking Modals:** Clicking any citation pill opens an inspection modal displaying the source quote, the AI's reason for citing it, and a direct link (*"View in Jira"* or *"View in Confluence"*).
+- **Deep-Linking Modals:** Clicking any citation pill opens an inspection modal displaying the source quote, the AI's reason for citing it, and a direct link (*"View in Jira"* — to this issue, a comment, or the linked issue — *"View in Confluence"*, or *"View in Bitbucket"*).
 
 ### 3. Dynamic Source Filtering
 Teams have full control over what feeds the AI. The **Sources** filter popup allows engineers to selectively toggle any combination of source types (e.g., exclude general comments and analyze only Status History + Confluence Specs).
 
-### 4. 32-Bit Content Fingerprinting & Zero-Waste Caching
-To eliminate wasteful LLM invocations and protect team quotas, Recuerdo implements a lightweight 32-bit rolling hash across all issue contents, comments, attachments, and transitions.
-- **Instant Loads:** Unchanged tickets are served from Forge KVS storage in < 50ms.
-- **Smart Invalidation:** Modifying a description, adding a comment, or uploading a file instantly invalidates the fingerprint, giving users fresh insights upon clicking **Refresh**.
+### 4. 🤖 Rovo Agent — Ask From Anywhere in Jira
+Chat with the **Recuerdo** agent in Rovo: *"Why was PROJ-123 resolved?"*
+- **Light summary, deliberately uncited.** The agent explains what happened and always ends with a link to the issue and a pointer to Recuerdo's panel, where the full verified citations live. The trust mechanism stays in one place.
+- **Resolves through conversation, not guessing.** If you don't give an issue key (or the description is vague), it lists the matching issues and asks which one you mean.
+- **Permission-safe by construction.** Every lookup runs **as the asking user** (`asUser`), never as the app, so Jira's own permission system decides what the agent can see. An issue that doesn't exist and an issue you aren't allowed to see produce the **identical** reply, so the agent can never reveal that a restricted issue exists. An automated test fails the build if app-level access is ever introduced into the agent code.
 
-### 5. Long-Thread Windowing & Budget Protection
+### 5. Content Fingerprinting & Zero-Waste Caching
+To eliminate wasteful LLM invocations and protect team quotas, Recuerdo implements a lightweight 32-bit rolling hash across all issue contents, comments, attachments, transitions, linked issues and pull requests.
+- **Instant Loads:** Unchanged tickets are served straight from Forge KVS storage without calling the AI.
+- **Smart Invalidation:** Modifying a description, adding a comment, uploading a file, or a linked issue / pull request changing state invalidates the fingerprint, giving users fresh insights upon clicking **Refresh**.
+
+### 6. Long-Thread Windowing & Budget Protection
 On issues with 30–100+ comments, Recuerdo applies intelligent head/tail windowing:
 - Preserves the first 5 comments (initial triage / root cause discovery).
 - Inserts a citable note for omitted intermediate discussion.
 - Preserves the last 15 comments (PR merges, deployment confirmations, and verification).
 - Truncates oversized comments (> 1,200 chars) to prevent pasted stack traces from blowing the token budget.
 
-### 6. 100% AWS Bedrock Mantle Backend
-- Bypasses standard Bedrock daily token caps by communicating directly with **AWS Bedrock Mantle** (`us-east-1`) via AWS SigV4 signed requests.
-- **Sub-2s warm latency** powered by **DeepSeek V3** (`deepseek.v3-v1:0`).
-- Seamless automatic failover to **Qwen 3 235B** (`qwen.qwen3-235b-a22b-2507-v1:0`).
+### 7. 100% AWS Bedrock Mantle Backend — With Monitoring Instead of a Hidden Fallback
+- Communicates directly with **AWS Bedrock Mantle** (`us-east-1`) via AWS SigV4 signed requests from a small Lambda proxy.
+- Model chain: **DeepSeek V3.2** (`deepseek.v3.2`) → **DeepSeek V3.1** (`deepseek.v3.1`) → **Qwen3 235B** (`qwen.qwen3-235b-a22b-2507`). A model that errors, times out, or returns malformed output simply hands over to the next one.
+- **No third-party AI fallback, by design.** Instead, a scheduled health check (below) tells the owner immediately if a model is renamed or retired.
+
+### 8. Reliability: Scheduled Health Check
+A small CloudFormation stack (`infra/health-check/`) calls the proxy's `health` mode at **07:00 and 19:00 IST** and emails the owner via SNS:
+- **ALERT** if no model answers (with a per-model failure list).
+- **WARNING** if the proxy only works through a fallback model — an early signal that the primary model was renamed.
+- A CloudWatch alarm also fires if the checker itself fails to run.
+
+See [`infra/health-check/README.md`](infra/health-check/README.md).
 
 ---
 
@@ -88,13 +115,18 @@ npm test
 npm run lint
 ```
 
-**Test Coverage (23 Automated Tests):**
+**Test Coverage (65 Automated Tests):**
 - ✔ Content fingerprint generation & change detection (edits, additions, status changes, attachments, Confluence docs).
 - ✔ Citation grouping parser (grouping `[1][2]`, handling whitespace, preserving delimiters).
 - ✔ Comment thread windowing (50-comment threads, truncation limits).
 - ✔ Attachment and status changelog sources extraction.
 - ✔ Confluence URL parser and page ID extractor.
 - ✔ Empty ticket resilience.
+- ✔ Dynamic resolution status & in-panel chat.
+- ✔ Linked issues source (parent/links/subtasks, link-direction phrasing, de-duplication, caps, fallbacks).
+- ✔ Bitbucket PR source (URL parsing incl. look-alike hosts, API URLs, merge-message handling, caching rules, KVS-safe keys).
+- ✔ Scheduled health check (runs the exact Lambda code from the CloudFormation template against a mocked proxy and SNS).
+- ✔ Rovo agent (key/context parsing, injection-safe search, identical not-found vs no-permission replies, candidate disambiguation, and a guard that fails the build if `asApp` ever appears in the agent code).
 
 ---
 
@@ -103,22 +135,38 @@ npm run lint
 ### Prerequisites
 - Node.js 22.x or 24.x
 - Atlassian Forge CLI (`npm install -g @forge/cli`)
-- Configured Forge environment variables:
-  ```bash
-  forge variables set --encrypt LAMBDA_PROXY_URL "<your-lambda-function-url>"
-  forge variables set --encrypt LAMBDA_PROXY_SECRET "<your-shared-secret>"
-  ```
+- The AWS Lambda proxy deployed (Node.js runtime, Function URL enabled) with environment variable `SHARED_SECRET`, and Bedrock Mantle access in `us-east-1`.
+
+### Forge environment variables
+Set these for **each** Forge environment you deploy (`development`, `production`):
+```bash
+forge variables set --encrypt LAMBDA_PROXY_URL "<your-lambda-function-url>" -e production
+forge variables set --encrypt LAMBDA_PROXY_SECRET "<same value as the Lambda's SHARED_SECRET>" -e production
+
+# Optional: read private Bitbucket repos (app-wide token — see the note under Bitbucket Pull Requests)
+# forge variables set --encrypt BITBUCKET_ACCESS_TOKEN "<token>" -e production
+```
+Variable changes only take effect after the next `forge deploy`.
 
 ### Build & Deploy
 ```bash
-# Deploy to development
-forge deploy -e development
+forge lint
 
-# Install or upgrade on your Jira site
-forge install --upgrade --site <your-domain>.atlassian.net --product jira --environment development
+# Deploy
+forge deploy -e production
+
+# Install, or upgrade an existing install (needed when permissions/egress change)
+forge install --upgrade --site <your-domain>.atlassian.net --product jira --environment production
 ```
+
+### Using the app
+- **Issue panel:** open any Jira issue and find the **Recuerdo** panel.
+- **Rovo agent:** open Rovo chat in Jira, choose the **Recuerdo** agent, and ask *"Why was PROJ-123 resolved?"* (Rovo must be enabled on the site).
+
+### AWS monitoring (optional but recommended)
+Deploy `infra/health-check/template.yaml` with CloudFormation — see [`infra/health-check/README.md`](infra/health-check/README.md).
 
 ---
 
 ## 📄 License
-MIT License. Created for the Atlassian Forge Hackathon.
+MIT License. Created for Atlassian Codegeist 2026.
