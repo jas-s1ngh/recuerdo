@@ -81,16 +81,48 @@ const TEXT_MIME_TYPES = new Set([
 // File extensions treated as readable text even if the MIME type is generic
 // (e.g. "application/octet-stream" for .log files uploaded from Windows).
 const TEXT_EXTENSIONS = new Set([
-  "txt", "log", "md", "markdown", "csv", "json", "yaml", "yml",
-  "xml", "html", "htm", "js", "ts", "jsx", "tsx", "py", "rs",
-  "go", "java", "kt", "rb", "php", "sh", "bash", "zsh", "fish",
-  "sql", "toml", "ini", "cfg", "conf", "env", "properties",
+  "txt",
+  "log",
+  "md",
+  "markdown",
+  "csv",
+  "json",
+  "yaml",
+  "yml",
+  "xml",
+  "html",
+  "htm",
+  "js",
+  "ts",
+  "jsx",
+  "tsx",
+  "py",
+  "rs",
+  "go",
+  "java",
+  "kt",
+  "rb",
+  "php",
+  "sh",
+  "bash",
+  "zsh",
+  "fish",
+  "sql",
+  "toml",
+  "ini",
+  "cfg",
+  "conf",
+  "env",
+  "properties",
 ]);
 
 // Returns true for file types our AI backend can actually read.
 // Images, PDFs, videos, and binary blobs return false — the AI is text-only.
 function isTextReadable(mimeType, filename) {
-  if (mimeType && TEXT_MIME_TYPES.has(mimeType.toLowerCase().split(";")[0].trim())) {
+  if (
+    mimeType &&
+    TEXT_MIME_TYPES.has(mimeType.toLowerCase().split(";")[0].trim())
+  ) {
     return true;
   }
   if (filename) {
@@ -105,7 +137,18 @@ function isTextReadable(mimeType, filename) {
 // artifact exists, even though it cannot see the pixels.
 function isImageFile(mimeType, filename) {
   if (mimeType && mimeType.toLowerCase().startsWith("image/")) return true;
-  const imageExts = new Set(["jpg", "jpeg", "png", "gif", "webp", "svg", "bmp", "ico", "tiff", "heic"]);
+  const imageExts = new Set([
+    "jpg",
+    "jpeg",
+    "png",
+    "gif",
+    "webp",
+    "svg",
+    "bmp",
+    "ico",
+    "tiff",
+    "heic",
+  ]);
   if (filename) {
     const ext = filename.split(".").pop()?.toLowerCase();
     if (ext && imageExts.has(ext)) return true;
@@ -120,12 +163,17 @@ async function safeRequestJira(routeUrl) {
   try {
     const res = await api.asUser().requestJira(routeUrl);
     if (res.status === 401) {
-      console.warn("asUser() requestJira returned 401, falling back to asApp()");
+      console.warn(
+        "asUser() requestJira returned 401, falling back to asApp()",
+      );
       return await api.asApp().requestJira(routeUrl);
     }
     return res;
   } catch (err) {
-    console.warn("asUser() requestJira threw error, falling back to asApp():", err.message);
+    console.warn(
+      "asUser() requestJira threw error, falling back to asApp():",
+      err.message,
+    );
     return await api.asApp().requestJira(routeUrl);
   }
 }
@@ -134,12 +182,17 @@ async function safeRequestConfluence(routeUrl) {
   try {
     const res = await api.asUser().requestConfluence(routeUrl);
     if (res.status === 401) {
-      console.warn("asUser() requestConfluence returned 401, falling back to asApp()");
+      console.warn(
+        "asUser() requestConfluence returned 401, falling back to asApp()",
+      );
       return await api.asApp().requestConfluence(routeUrl);
     }
     return res;
   } catch (err) {
-    console.warn("asUser() requestConfluence threw error, falling back to asApp():", err.message);
+    console.warn(
+      "asUser() requestConfluence threw error, falling back to asApp():",
+      err.message,
+    );
     return await api.asApp().requestConfluence(routeUrl);
   }
 }
@@ -159,7 +212,9 @@ async function fetchAttachmentText(attachmentId, maxChars) {
     );
 
     if (!res.ok) {
-      console.warn(`Attachment ${attachmentId} content fetch returned ${res.status}`);
+      console.warn(
+        `Attachment ${attachmentId} content fetch returned ${res.status}`,
+      );
       return null;
     }
 
@@ -171,7 +226,10 @@ async function fetchAttachmentText(attachmentId, maxChars) {
     // Truncate to our budget. We append a note so the AI knows it was cut.
     return truncateText(rawText.trim(), maxChars);
   } catch (err) {
-    console.warn(`Could not fetch attachment ${attachmentId} content:`, err.message);
+    console.warn(
+      `Could not fetch attachment ${attachmentId} content:`,
+      err.message,
+    );
     return null;
   }
 }
@@ -196,7 +254,10 @@ function extractUrlsFromADF(adf) {
   const urls = [];
   const walk = (node) => {
     if (!node) return;
-    if ((node.type === "inlineCard" || node.type === "blockCard") && node.attrs?.url) {
+    if (
+      (node.type === "inlineCard" || node.type === "blockCard") &&
+      node.attrs?.url
+    ) {
       urls.push(node.attrs.url);
     }
     if (node.marks && Array.isArray(node.marks)) {
@@ -329,7 +390,9 @@ function computeContentFingerprint({
     status || "",
     resolution || "",
     ...comments.map((c) => `${c.id}|${c.created}|${c.text}`),
-    ...attachments.map((a) => `${a.id}|${a.filename}|${a.size}|${a.content?.slice(0, 50) ?? ""}`),
+    ...attachments.map(
+      (a) => `${a.id}|${a.filename}|${a.size}|${a.content?.slice(0, 50) ?? ""}`,
+    ),
     ...transitions.map((t) => `${t.field}|${t.from}|${t.to}|${t.created}`),
     ...confluencePages.map(
       (cp) => `${cp.pageId}|${cp.title}|${cp.text.slice(0, 50)}`,
@@ -391,7 +454,9 @@ async function fetchLinkedIssueDetail(key) {
       route`/rest/api/3/issue/${key}?fields=summary,status,resolution,description`,
     );
     if (res.status === 403 || res.status === 404) {
-      console.warn(`Linked issue ${key} is not accessible (${res.status}); skipping`);
+      console.warn(
+        `Linked issue ${key} is not accessible (${res.status}); skipping`,
+      );
       return { inaccessible: true };
     }
     if (!res.ok) {
@@ -445,7 +510,9 @@ async function fetchBitbucketPullRequest(ref) {
   try {
     const res = await bitbucketGet(buildPrApiUrl(ref));
     if (res.status === 401 || res.status === 403 || res.status === 404) {
-      console.warn(`Bitbucket PR ${ref.workspace}/${ref.repo}#${ref.id} not accessible (${res.status}); skipping`);
+      console.warn(
+        `Bitbucket PR ${ref.workspace}/${ref.repo}#${ref.id} not accessible (${res.status}); skipping`,
+      );
       try {
         await kvs.set(cacheKey, { fetchedAt: Date.now(), inaccessible: true });
       } catch (err) {
@@ -553,9 +620,7 @@ async function fetchIssueData(issueKey) {
 
   const rawConfluenceUrls = [
     ...extractUrlsFromADF(issue.fields?.description),
-    ...(commentsData.comments || []).flatMap((c) =>
-      extractUrlsFromADF(c.body),
-    ),
+    ...(commentsData.comments || []).flatMap((c) => extractUrlsFromADF(c.body)),
   ];
   const wikiRegex =
     /https:\/\/[a-zA-Z0-9-]+\.atlassian\.net\/wiki\/[^\s"')\]]+/g;
@@ -586,7 +651,9 @@ async function fetchIssueData(issueKey) {
     await Promise.all(
       linkedIssueRefs.map(async (ref) => {
         const detail = await fetchLinkedIssueDetail(ref.key);
-        return detail?.inaccessible ? null : mergeLinkedIssueDetail(ref, detail);
+        return detail?.inaccessible
+          ? null
+          : mergeLinkedIssueDetail(ref, detail);
       }),
     )
   ).filter(Boolean);
@@ -692,7 +759,6 @@ resolver.define("getIssueContext", async (req) => {
       // is the only branch that spends an AI call, using the user's
       // current (live) selection, since that's what's being applied now.
 
-
       const hasAnyContent =
         Boolean(description) ||
         comments.length > 0 ||
@@ -734,7 +800,11 @@ resolver.define("getIssueContext", async (req) => {
         // next attempt gets a real chance to succeed instead of being stuck
         // replaying a stored failure.
         if (aiResult.heading) {
-          aiResult = { ...aiResult, fingerprint: currentFingerprint, selection };
+          aiResult = {
+            ...aiResult,
+            fingerprint: currentFingerprint,
+            selection,
+          };
           await kvs.set(cacheKey, aiResult);
         }
       }
@@ -1144,7 +1214,10 @@ function buildChatPrompt({
 
   const recentHistory = history
     .slice(-6)
-    .map((m) => `${m.authorName || (m.isUser ? "Teammate" : "Recuerdo")}: ${m.text}`)
+    .map(
+      (m) =>
+        `${m.authorName || (m.isUser ? "Teammate" : "Recuerdo")}: ${m.text}`,
+    )
     .join("\n");
 
   return [
@@ -1216,6 +1289,17 @@ resolver.define("sendChatMessage", async (req) => {
       pullRequests,
     } = issueData;
 
+    // Number chat citations against the SAME source list the panel's citation
+    // popup uses: the selection that produced the summary currently shown
+    // (cached), else the live selection. Using "everything" here made
+    // [n] markers open the wrong source after a user toggled any category.
+    const cachedResult = await kvs.get(cacheKeyFor(issueKey));
+    const storedSelection = await kvs.get(selectionKeyFor(issueKey));
+    const chatSelection = cachedResult?.selection || {
+      ...DEFAULT_SELECTION,
+      ...(storedSelection || {}),
+    };
+
     const sources = buildSourceList({
       description,
       comments,
@@ -1224,7 +1308,7 @@ resolver.define("sendChatMessage", async (req) => {
       confluencePages,
       linkedIssues,
       pullRequests,
-      selection: DEFAULT_SELECTION,
+      selection: chatSelection,
     });
 
     const existingHistory = (await kvs.get(chatKeyFor(issueKey))) || [];

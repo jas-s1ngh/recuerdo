@@ -6,6 +6,11 @@
 //     where the full citation mechanism lives.
 //  2. No guessing. No issue key (or a vague description) => list candidates
 //     and ask the user to clarify.
+//  2b. Finding the issue when no key is given: retrieve a pool of issues the
+//     asking user can see (asUser), let the AI (Lambda "match" mode) choose
+//     which ones the user means, and only ever accept keys that are IN that
+//     pool. If the AI is slow or down, fall back to keyword ranking so the
+//     agent keeps working.
 //  3. Permissions: every Jira lookup goes through the injected requestJira,
 //     which src/rovo.js wires to asUser() — NEVER asApp() — so Jira's own
 //     permission system decides what the asker may see. "Issue doesn't exist"
@@ -39,9 +44,21 @@ const STOPWORDS = new Set(
     "why was were is are the a an of for to on in at and or about with what whats happened happen " +
     "tell me show how did does do state current status resolved resolve resolution closed close " +
     "fixed fix issue issues ticket tickets bug it its that this which who when explain please " +
-    "can you i my our"
+    "can you i my our like something popping lot find get got any there had have has could would " +
+    "should going just some really very pop up out into than then them they their been being " +
+    "so but if as by from not no yes also more most such only own same too let know sure thing things " +
+    "tried said say says think see look looking seems seem happening"
   ).split(" "),
 );
+
+const MAX_SEARCH_TERMS = 8;
+const MAX_TERM_CHARS = 40;
+const SEARCH_POOL = 25;
+const RECENT_POOL = 50;
+export const MAX_POOL = 60;
+const SNIPPET_CHARS = 200;
+// Fallback when Jira's text search finds nothing: scan recently updated issues.
+export const RECENT_JQL = "updated >= -730d ORDER BY updated DESC";
 
 // ---------- results (what the agent receives) ----------
 
@@ -73,7 +90,8 @@ export function needsDescriptionResult() {
 
 export function candidatesResult(candidates) {
   const lines = candidates.map(
-    (c, i) => `${i + 1}. ${c.key} — ${c.summary}${c.status ? ` (${c.status})` : ""}`,
+    (c, i) =>
+      `${i + 1}. ${c.key} — ${c.summary}${c.status ? ` (${c.status})` : ""}${c.reason ? ` — ${c.reason}` : ""}`,
   );
   return {
     status: "needs_clarification",
@@ -136,17 +154,155 @@ export function resolveIssueKey(query, contextKey) {
   return null;
 }
 
-// Free text -> a safe JQL text search. Everything except letters, digits and
-// spaces is stripped, so the input can never break out of the quoted term.
-export function buildSearchJql(query) {
+// Free text -> the few words worth searching for. Error codes (e.g. 401) and
+// longer words are the most specific, so they come first; filler is dropped.
+export function extractSearchTerms(query) {
+  const seen = new Set();
+  const terms = [];
   const words = String(query || "")
     .replace(/[^\p{L}\p{N}\s]/gu, " ")
     .toLowerCase()
-    .split(/\s+/)
-    .filter((w) => w && !STOPWORDS.has(w));
-  const term = words.join(" ").slice(0, 100).trim();
-  if (!term) return null;
-  return `text ~ "${term}" ORDER BY updated DESC`;
+    .split(/\s+/);
+  for (const raw of words) {
+    const w = raw.slice(0, MAX_TERM_CHARS); // a pasted hash/URL must not become a giant term
+    if (!w || w.length < 2 || STOPWORDS.has(w) || seen.has(w)) continue;
+    seen.add(w);
+    terms.push(w);
+  }
+  const weight = (w) => (/^\d{3,}$/.test(w) ? 100 : 0) + w.length;
+  return terms.sort((a, b) => weight(b) - weight(a)).slice(0, MAX_SEARCH_TERMS);
+}
+
+// Any-of search (a long natural question rarely has EVERY word in the issue).
+// Terms contain only letters/digits, so they can never break out of the quotes.
+export function buildSearchJql(query) {
+  const terms = extractSearchTerms(query);
+  if (terms.length === 0) return null;
+  const clauses = terms.map((t) => `text ~ "${t}${t.length >= 3 ? "*" : ""}"`);
+  return `(${clauses.join(" OR ")}) ORDER BY updated DESC`;
+}
+
+const tokenize = (text) =>
+  String(text || "")
+    .toLowerCase()
+    .match(/[\p{L}\p{N}]+/gu) || [];
+
+// "authentication" should match "auth"; numbers (401) must match exactly.
+function tokenMatches(term, token) {
+  if (term === token) return true;
+  if (/^\d+$/.test(term) || /^\d+$/.test(token)) return false;
+  return (
+    Math.min(term.length, token.length) >= 3 &&
+    (term.startsWith(token) || token.startsWith(term))
+  );
+}
+
+// Orders issues by how well they match the user's words (summary counts more
+// than description). keepUnscored keeps Jira's own hits that matched only via
+// comments etc., after the scored ones.
+export function rankCandidates(terms, issues, { keepUnscored = false } = {}) {
+  const scored = (issues || []).map((issue, index) => {
+    const f = issue.fields || {};
+    const summaryTokens = tokenize(f.summary);
+    const descTokens = tokenize(adfToText(f.description));
+    let score = 0;
+    for (const term of terms) {
+      if (summaryTokens.some((t) => tokenMatches(term, t))) score += 3;
+      else if (descTokens.some((t) => tokenMatches(term, t))) score += 1;
+    }
+    return { issue, index, score };
+  });
+  return scored
+    .filter((c) => c.score > 0 || keepUnscored)
+    .sort((a, b) => b.score - a.score || a.index - b.index)
+    .map((c) => ({
+      key: c.issue.key,
+      summary: c.issue.fields?.summary || "",
+      status: c.issue.fields?.status?.name || "",
+    }));
+}
+
+// ---------- AI matching: pool in, validated keys out ----------
+
+const oneLine = (t) =>
+  String(t || "")
+    .replace(/\s+/g, " ")
+    .trim();
+
+// What the AI gets to see about each candidate issue (kept short).
+export function toPoolEntry(issue, textHit = false) {
+  const f = issue.fields || {};
+  const snippet = oneLine(adfToText(f.description));
+  return {
+    key: issue.key,
+    summary: oneLine(f.summary),
+    status: f.status?.name || "",
+    snippet:
+      snippet.length > SNIPPET_CHARS
+        ? `${snippet.slice(0, SNIPPET_CHARS)}…`
+        : snippet,
+    textHit,
+  };
+}
+
+// Pool = Jira full-text hits first (flagged: that search also covers comments,
+// which the snippet below does not show), then recently updated issues.
+// De-duplicated and capped.
+export function mergePool(textIssues, ...otherLists) {
+  const seen = new Set();
+  const pool = [];
+  const add = (list, textHit) => {
+    for (const issue of list || []) {
+      if (!issue?.key || seen.has(issue.key)) continue;
+      seen.add(issue.key);
+      pool.push(toPoolEntry(issue, textHit));
+      if (pool.length >= MAX_POOL) return true;
+    }
+    return false;
+  };
+  if (add(textIssues, true)) return pool;
+  for (const list of otherLists) if (add(list, false)) return pool;
+  return pool;
+}
+
+export function buildMatchPrompt(query, pool) {
+  const lines = pool.map(
+    (p, i) =>
+      `${i + 1}. ${p.textHit ? "[text-hit] " : ""}${p.key} | ${p.status || "?"} | ${p.summary}${p.snippet ? ` | ${p.snippet}` : ""}`,
+  );
+  const hasHits = pool.some((p) => p.textHit);
+  const note = hasHits
+    ? "Note: entries tagged [text-hit] were returned by a full-text search for the user's words, which also searches comments, so they probably contain those words even when the short snippet does not show them.\n\n"
+    : "";
+  return `User message: ${oneLine(query).slice(0, 500)}\n\n${note}<issues>\n${lines.join("\n")}\n</issues>`;
+}
+
+// The AI's answer is only a SUGGESTION: keep a match only if its key is in the
+// pool we fetched as the asking user. Everything shown (summary, status) comes
+// from our pool, never from the model, so nothing outside what the user can
+// already see can ever be surfaced — even if ticket text tries to inject
+// instructions.
+export function parseMatches(matches, pool) {
+  const byKey = new Map(pool.map((p) => [p.key.toUpperCase(), p]));
+  const seen = new Set();
+  const out = [];
+  for (const m of Array.isArray(matches) ? matches : []) {
+    const key = typeof m?.key === "string" ? m.key.trim().toUpperCase() : "";
+    const entry = byKey.get(key);
+    if (!entry || seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      key: entry.key,
+      summary: entry.summary,
+      status: entry.status,
+      reason: oneLine(typeof m.reason === "string" ? m.reason : "").slice(
+        0,
+        160,
+      ),
+    });
+    if (out.length === MAX_CANDIDATES) break;
+  }
+  return out;
 }
 
 // ---------- ADF + brief building ----------
@@ -158,7 +314,9 @@ export function adfToText(node) {
   if (node.type === "hardBreak") return "\n";
   if (node.type === "mention") return node.attrs?.text || "";
   if (node.type === "inlineCard") return node.attrs?.url || "";
-  const inner = Array.isArray(node.content) ? node.content.map(adfToText).join("") : "";
+  const inner = Array.isArray(node.content)
+    ? node.content.map(adfToText).join("")
+    : "";
   if (node.type === "listItem") return `- ${inner.trim()}\n`;
   if (["paragraph", "heading", "codeBlock", "blockquote"].includes(node.type)) {
     return `${inner}\n`;
@@ -176,7 +334,9 @@ export function buildBrief(issue, commentsJson) {
 
   // Order-independent: sort oldest->newest, keep the most recent few.
   const comments = [...(commentsJson?.comments || [])]
-    .sort((a, b) => String(a.created || "").localeCompare(String(b.created || "")))
+    .sort((a, b) =>
+      String(a.created || "").localeCompare(String(b.created || "")),
+    )
     .slice(-MAX_COMMENTS)
     .map((c) => ({
       author: c.author?.displayName || "Unknown",
@@ -234,7 +394,7 @@ function siteOrigin(url) {
 
 // deps.requestJira(path) MUST be backed by asUser(). deps.route is Forge's
 // `route` template tag (escapes interpolated values).
-export function createWhyResolved({ requestJira, route }) {
+export function createWhyResolved({ requestJira, route, matchWithAi }) {
   async function resolveSiteUrl(issueSelf, ctx) {
     const fromSelf = siteOrigin(issueSelf);
     if (fromSelf) return fromSelf;
@@ -273,38 +433,104 @@ export function createWhyResolved({ requestJira, route }) {
     }
 
     const siteUrl = await resolveSiteUrl(issue.self, ctx);
-    const issueUrl = siteUrl ? `${siteUrl}/browse/${issue.key}` : `Issue key: ${issue.key}`;
+    const issueUrl = siteUrl
+      ? `${siteUrl}/browse/${issue.key}`
+      : `Issue key: ${issue.key}`;
     return foundResult(buildBrief(issue, commentsJson), issueUrl);
   }
 
-  async function lookupByDescription(query) {
-    const jql = buildSearchJql(query);
-    if (!jql) return needsDescriptionResult();
-
+  // One Jira search. 401/403 => { denied } (treated as "not found");
+  // anything else unexpected is logged loudly and surfaced as { failed },
+  // NOT silently turned into "no results".
+  async function searchIssues(jql, maxResults) {
     const res = await requestJira(
-      route`/rest/api/3/search/jql?jql=${jql}&maxResults=${MAX_CANDIDATES}&fields=summary,status`,
+      route`/rest/api/3/search/jql?jql=${jql}&maxResults=${maxResults}&fields=summary,status,description`,
     );
-    if ([400, 401, 403, 404].includes(res.status)) return notFoundResult();
+    if (res.status === 401 || res.status === 403) return { denied: true };
     if (!res.ok) {
-      console.warn(`Rovo issue search returned ${res.status}`);
-      return tempErrorResult();
+      let detail = "";
+      try {
+        detail =
+          typeof res.text === "function"
+            ? (await res.text()).slice(0, 300)
+            : "";
+      } catch {
+        /* ignore */
+      }
+      console.warn(`Rovo issue search returned ${res.status} ${detail}`);
+      return { failed: true };
     }
-    const data = await res.json();
-    const candidates = (data.issues || []).slice(0, MAX_CANDIDATES).map((i) => ({
-      key: i.key,
-      summary: i.fields?.summary || "",
-      status: i.fields?.status?.name || "",
-    }));
-    return candidates.length === 0 ? notFoundResult() : candidatesResult(candidates);
+    return { issues: (await res.json()).issues || [] };
+  }
+
+  async function lookupByDescription(query) {
+    const terms = extractSearchTerms(query);
+    if (terms.length === 0) return needsDescriptionResult();
+
+    // Retrieval: everything here runs as the asking user, so the pool can
+    // only contain issues they are allowed to see.
+    const [text, recent] = await Promise.all([
+      searchIssues(buildSearchJql(query), SEARCH_POOL),
+      searchIssues(RECENT_JQL, RECENT_POOL),
+    ]);
+    if (text.denied || recent.denied) return notFoundResult();
+    if (text.failed && recent.failed) return tempErrorResult();
+    const textIssues = text.issues || [];
+    const recentIssues = recent.issues || [];
+
+    // Selection: the AI reads the user's message against the pool.
+    const pool = mergePool(textIssues, recentIssues);
+    let candidates = null;
+    let ai = "off";
+    if (matchWithAi && pool.length > 0) {
+      try {
+        const matches = await matchWithAi(query, pool);
+        if (Array.isArray(matches)) {
+          candidates = parseMatches(matches, pool);
+          ai = candidates.length > 0 ? "ok" : "empty";
+        } else {
+          ai = "unavailable";
+        }
+      } catch (err) {
+        ai = "failed";
+        console.warn(
+          "Rovo AI match unavailable, using keyword ranking:",
+          err.message,
+        );
+      }
+    }
+
+    // Safety nets. AI slow/down/misconfigured -> keyword ranking. AI found
+    // nothing but Jira's full-text search did (the words may sit in a comment
+    // the AI couldn't see) -> offer those hits; the user confirms anyway.
+    if (candidates === null) {
+      candidates = rankCandidates(terms, textIssues, { keepUnscored: true });
+      if (candidates.length === 0)
+        candidates = rankCandidates(terms, recentIssues);
+    } else if (candidates.length === 0 && textIssues.length > 0) {
+      candidates = rankCandidates(terms, textIssues, { keepUnscored: true });
+    }
+
+    // Counts only (no user text) so `forge logs` can explain a miss.
+    console.log(
+      `Rovo lookup: terms=${terms.length} textHits=${textIssues.length} recent=${recentIssues.length} pool=${pool.length} ai=${ai} candidates=${candidates.length}`,
+    );
+
+    const top = candidates.slice(0, MAX_CANDIDATES);
+    return top.length === 0 ? notFoundResult() : candidatesResult(top);
   }
 
   return async function whyResolved(payload) {
     try {
       const query =
-        typeof payload?.query === "string" ? payload.query.trim().slice(0, 300) : "";
+        typeof payload?.query === "string"
+          ? payload.query.trim().slice(0, 300)
+          : "";
       const ctx = payload?.context;
       const key = resolveIssueKey(query, issueKeyFromContext(ctx));
-      return key ? await lookupByKey(key, ctx) : await lookupByDescription(query);
+      return key
+        ? await lookupByKey(key, ctx)
+        : await lookupByDescription(query);
     } catch (err) {
       console.error("Rovo whyResolved failed:", err.message);
       return tempErrorResult();

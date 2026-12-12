@@ -73,7 +73,7 @@ Teams have full control over what feeds the AI. The **Sources** filter popup all
 ### 4. 🤖 Rovo Agent — Ask From Anywhere in Jira
 Chat with the **Recuerdo** agent in Rovo: *"Why was PROJ-123 resolved?"*
 - **Light summary, deliberately uncited.** The agent explains what happened and always ends with a link to the issue and a pointer to Recuerdo's panel, where the full verified citations live. The trust mechanism stays in one place.
-- **Resolves through conversation, not guessing.** If you don't give an issue key (or the description is vague), it lists the matching issues and asks which one you mean.
+- **Resolves through conversation, not guessing — with AI doing the matching.** Give an issue key and it goes straight to it. If you only describe the issue (*"the thing where users kept getting 401 errors"*), Recuerdo fetches the issues **you** are allowed to see, asks the AI which ones you probably mean, and lists them with a one-line reason so you can confirm. The AI can only choose from that visible list — any key outside it is discarded — and if the AI step is slow or unavailable the agent falls back to keyword ranking, so it keeps working.
 - **Permission-safe by construction.** Every lookup runs **as the asking user** (`asUser`), never as the app, so Jira's own permission system decides what the agent can see. An issue that doesn't exist and an issue you aren't allowed to see produce the **identical** reply, so the agent can never reveal that a restricted issue exists. An automated test fails the build if app-level access is ever introduced into the agent code.
 
 ### 5. Content Fingerprinting & Zero-Waste Caching
@@ -115,7 +115,7 @@ npm test
 npm run lint
 ```
 
-**Test Coverage (65 Automated Tests):**
+**Test Coverage (82 Automated Tests):**
 - ✔ Content fingerprint generation & change detection (edits, additions, status changes, attachments, Confluence docs).
 - ✔ Citation grouping parser (grouping `[1][2]`, handling whitespace, preserving delimiters).
 - ✔ Comment thread windowing (50-comment threads, truncation limits).
@@ -126,7 +126,7 @@ npm run lint
 - ✔ Linked issues source (parent/links/subtasks, link-direction phrasing, de-duplication, caps, fallbacks).
 - ✔ Bitbucket PR source (URL parsing incl. look-alike hosts, API URLs, merge-message handling, caching rules, KVS-safe keys).
 - ✔ Scheduled health check (runs the exact Lambda code from the CloudFormation template against a mocked proxy and SNS).
-- ✔ Rovo agent (key/context parsing, injection-safe search, identical not-found vs no-permission replies, candidate disambiguation, and a guard that fails the build if `asApp` ever appears in the agent code).
+- ✔ Rovo agent (key/context parsing, injection-safe search, identical not-found vs no-permission replies, AI-assisted candidate matching that can only pick from issues the user can see, fallback when the AI is unavailable, and a guard that fails the build if `asApp` ever appears in the agent code).
 
 ---
 
