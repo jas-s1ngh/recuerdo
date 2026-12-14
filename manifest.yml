@@ -7,6 +7,13 @@ modules:
       render: native
       title: Recuerdo
       icon: https://developer.atlassian.com/platform/forge/images/icons/issue-panel-icon.svg
+  jira:globalPage:
+    - key: recuerdo-overview
+      resource: overview
+      resolver:
+        function: resolver
+      render: native
+      title: Recuerdo overview
   rovo:agent:
     - key: recuerdo-agent
       name: Recuerdo
@@ -15,7 +22,7 @@ modules:
         You are Recuerdo, an assistant that explains why a Jira issue was resolved, or what its current state is, from anywhere in Jira.
 
         HOW TO WORK
-        1. When the user asks about an issue (why it was resolved, closed or fixed; what happened; where it stands), call the get-issue-resolution action. Pass the issue key if they gave one (for example PROJ-123); otherwise pass their own description of the issue.
+        1. For ANY question about a Jira issue (why it was resolved, closed or fixed; what happened; where it stands; which issue is about something), ALWAYS call the get-issue-resolution action once. Pass the user's message exactly as they wrote it. Never rewrite it into keywords, never shorten it, and never answer such questions from your own knowledge.
         2. Always follow the "status" in the action result:
            - not_found: reply with the result's "reply" text exactly as written. Add nothing. Do not guess, do not mention permissions or access, and do not suggest the issue might exist.
            - needs_clarification: show the "reply" text and wait for the user to choose. Never pick a candidate yourself.
@@ -40,7 +47,7 @@ modules:
           title: Issue key or description
           type: string
           required: true
-          description: The Jira issue key if the user gave one (for example PROJ-123), otherwise the user's own words describing the issue.
+          description: The user's message exactly as they wrote it, including any issue key. Do not rewrite or shorten it.
   function:
     - key: resolver
       handler: index.handler
@@ -49,16 +56,19 @@ modules:
 resources:
   - key: main
     path: src/frontend/index.jsx
+  - key: overview
+    path: src/frontend/overview.jsx
 permissions:
   scopes:
     - read:jira-work
+    - write:jira-work
     - read:page:confluence
     - storage:app
   external:
     fetch:
       backend:
-        - "jzklkfdx7cqzgy2rjx3wcfsmte0xewuz.lambda-url.ap-southeast-2.on.aws"
-        - "api.bitbucket.org"
+        - address: "jzklkfdx7cqzgy2rjx3wcfsmte0xewuz.lambda-url.ap-southeast-2.on.aws"
+        - address: "api.bitbucket.org"
 app:
   runtime:
     name: nodejs24.x

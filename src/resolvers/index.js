@@ -18,6 +18,13 @@ import {
   isInaccessibleCacheFresh,
   prCacheKey,
 } from "../lib/bitbucketPRs.js";
+import { createSeedDemoData } from "../lib/demoData.js";
+import {
+  buildOverview,
+  overviewError,
+  OVERVIEW_JQL,
+  OVERVIEW_POOL,
+} from "../lib/overviewData.js";
 
 const resolver = new Resolver();
 
@@ -1413,5 +1420,71 @@ function extractTextFromADF(adf) {
   adf.content.forEach(walk);
   return text.trim();
 }
+
+// ---------------------------------------------------------------------------
+// One-click sample data (so a brand-new site has something to explain).
+// Runs as the person who clicked: Jira decides whether they may create issues.
+// ---------------------------------------------------------------------------
+const seedDemo = createSeedDemoData({
+  requestJira: (path, init = {}) =>
+    api.asUser().requestJira(path, {
+      ...init,
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+      },
+    }),
+  route,
+});
+
+resolver.define("seedDemoData", async (req) => {
+  try {
+    return await seedDemo({ issueKey: req.payload?.issueKey });
+  } catch (err) {
+    console.error("seedDemoData failed:", err.message);
+    return {
+      status: "error",
+      message: "Couldn't create the sample data just now.",
+      issues: [],
+    };
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Overview page: what is open, what is resolved, what has gone quiet.
+// Issues are fetched as the viewing user, so they only see what Jira allows.
+// ---------------------------------------------------------------------------
+resolver.define("getOverview", async () => {
+  try {
+    const res = await api
+      .asUser()
+      .requestJira(
+        route`/rest/api/3/search/jql?jql=${OVERVIEW_JQL}&maxResults=${OVERVIEW_POOL}&fields=summary,status,resolution,project,updated,issuelinks,parent,subtasks`,
+        { headers: { Accept: "application/json" } },
+      );
+    if (!res.ok) {
+      console.warn(`Overview search returned ${res.status}`);
+      return overviewError("Couldn't load your issues just now.");
+    }
+    const issues = (await res.json()).issues || [];
+
+    // Recuerdo's own one-line explanation, where someone has opened the panel.
+    const headlines = new Map();
+    await Promise.all(
+      issues.map(async (issue) => {
+        try {
+          const record = await kvs.get(cacheKeyFor(issue.key));
+          if (record?.heading) headlines.set(issue.key, record.heading);
+        } catch {
+          /* no cached explanation */
+        }
+      }),
+    );
+    return buildOverview(issues, headlines);
+  } catch (err) {
+    console.error("getOverview failed:", err.message);
+    return overviewError("Couldn't load your issues just now.");
+  }
+});
 
 export const handler = resolver.getDefinitions();

@@ -5,7 +5,13 @@
 // can see. A unit test fails the build if the app-identity call ever appears
 // in this file or in src/lib/rovoAgent.js.
 import api, { route } from "@forge/api";
-import { createWhyResolved, buildMatchPrompt } from "./lib/rovoAgent.js";
+import { kvs } from "@forge/kvs";
+import {
+  createWhyResolved,
+  buildMatchPrompt,
+  summaryCacheKey,
+  knownSummaryText,
+} from "./lib/rovoAgent.js";
 
 const requestJira = (path) =>
   api.asUser().requestJira(path, { headers: { Accept: "application/json" } });
@@ -49,8 +55,26 @@ async function matchWithAi(query, pool) {
   }
 }
 
+// Recuerdo's own explanations (cached by the panel) for the issues in the
+// pool. Only issues the asking user can already see are ever looked up.
+async function loadKnown(keys) {
+  const known = new Map();
+  await Promise.all(
+    keys.map(async (key) => {
+      try {
+        const text = knownSummaryText(await kvs.get(summaryCacheKey(key)));
+        if (text) known.set(key, text);
+      } catch {
+        /* no cached explanation for this issue */
+      }
+    }),
+  );
+  return known;
+}
+
 export const whyResolved = createWhyResolved({
   requestJira,
   route,
   matchWithAi,
+  loadKnown,
 });

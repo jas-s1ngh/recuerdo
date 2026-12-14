@@ -200,15 +200,28 @@ function tokenMatches(term, token) {
 // Orders issues by how well they match the user's words (summary counts more
 // than description). keepUnscored keeps Jira's own hits that matched only via
 // comments etc., after the scored ones.
-export function rankCandidates(terms, issues, { keepUnscored = false } = {}) {
+export function rankCandidates(
+  terms,
+  issues,
+  { keepUnscored = false, known } = {},
+) {
   const scored = (issues || []).map((issue, index) => {
     const f = issue.fields || {};
     const summaryTokens = tokenize(f.summary);
     const descTokens = tokenize(adfToText(f.description));
+    const knownTokens = tokenize(known?.get(issue.key));
+    const commentTokens = tokenize(
+      (f.comment?.comments || []).map((c) => adfToText(c.body)).join(" "),
+    );
     let score = 0;
     for (const term of terms) {
       if (summaryTokens.some((t) => tokenMatches(term, t))) score += 3;
-      else if (descTokens.some((t) => tokenMatches(term, t))) score += 1;
+      else if (knownTokens.some((t) => tokenMatches(term, t))) score += 2;
+      else if (
+        descTokens.some((t) => tokenMatches(term, t)) ||
+        commentTokens.some((t) => tokenMatches(term, t))
+      )
+        score += 1;
     }
     return { issue, index, score };
   });
@@ -222,6 +235,34 @@ export function rankCandidates(terms, issues, { keepUnscored = false } = {}) {
     }));
 }
 
+// ---------- Recuerdo's own memory of an issue ----------
+
+// Must match cacheKeyFor() in src/resolvers/index.js (a test checks this).
+export function summaryCacheKey(issueKey) {
+  return `ai-summary#${issueKey}`;
+}
+
+const MAX_KNOWN_CHARS = 320;
+
+// The panel stores the AI explanation it generated for an issue. That text
+// already reflects attachments, comments, linked tickets and pull requests, so
+// it is the best evidence for "which issue is about X?". Returns "" if none.
+export function knownSummaryText(record) {
+  if (!record || typeof record.heading !== "string" || !record.heading.trim())
+    return "";
+  const parts = [record.heading.trim()];
+  for (const block of Array.isArray(record.body) ? record.body : []) {
+    if (block?.type === "paragraph" && typeof block.text === "string")
+      parts.push(block.text);
+    else if (block?.type === "bullets" && Array.isArray(block.items))
+      parts.push(...block.items.filter((i) => typeof i === "string"));
+  }
+  const text = oneLine(parts.join(". ").replace(/\[\d+\]/g, ""));
+  return text.length > MAX_KNOWN_CHARS
+    ? `${text.slice(0, MAX_KNOWN_CHARS)}…`
+    : text;
+}
+
 // ---------- AI matching: pool in, validated keys out ----------
 
 const oneLine = (t) =>
@@ -230,8 +271,13 @@ const oneLine = (t) =>
     .trim();
 
 // What the AI gets to see about each candidate issue (kept short).
-export function toPoolEntry(issue, textHit = false) {
+export function toPoolEntry(issue, textHit = false, known = "") {
   const f = issue.fields || {};
+  const comments = (f.comment?.comments || [])
+    .slice(-2)
+    .map((c) => oneLine(adfToText(c.body)).slice(0, 150))
+    .filter(Boolean)
+    .join(" / ");
   const snippet = oneLine(adfToText(f.description));
   return {
     key: issue.key,
@@ -241,6 +287,8 @@ export function toPoolEntry(issue, textHit = false) {
       snippet.length > SNIPPET_CHARS
         ? `${snippet.slice(0, SNIPPET_CHARS)}…`
         : snippet,
+    comments,
+    known,
     textHit,
   };
 }
@@ -248,27 +296,27 @@ export function toPoolEntry(issue, textHit = false) {
 // Pool = Jira full-text hits first (flagged: that search also covers comments,
 // which the snippet below does not show), then recently updated issues.
 // De-duplicated and capped.
-export function mergePool(textIssues, ...otherLists) {
+export function mergePool(textIssues, recentIssues, knownMap) {
   const seen = new Set();
   const pool = [];
   const add = (list, textHit) => {
     for (const issue of list || []) {
       if (!issue?.key || seen.has(issue.key)) continue;
       seen.add(issue.key);
-      pool.push(toPoolEntry(issue, textHit));
+      pool.push(toPoolEntry(issue, textHit, knownMap?.get(issue.key) || ""));
       if (pool.length >= MAX_POOL) return true;
     }
     return false;
   };
   if (add(textIssues, true)) return pool;
-  for (const list of otherLists) if (add(list, false)) return pool;
+  add(recentIssues, false);
   return pool;
 }
 
 export function buildMatchPrompt(query, pool) {
   const lines = pool.map(
     (p, i) =>
-      `${i + 1}. ${p.textHit ? "[text-hit] " : ""}${p.key} | ${p.status || "?"} | ${p.summary}${p.snippet ? ` | ${p.snippet}` : ""}`,
+      `${i + 1}. ${p.textHit ? "[text-hit] " : ""}${p.key} | ${p.status || "?"} | ${p.summary}${p.snippet ? ` | ${p.snippet}` : ""}${p.comments ? ` | Comments: ${p.comments}` : ""}${p.known ? ` | Recuerdo summary: ${p.known}` : ""}`,
   );
   const hasHits = pool.some((p) => p.textHit);
   const note = hasHits
@@ -394,7 +442,12 @@ function siteOrigin(url) {
 
 // deps.requestJira(path) MUST be backed by asUser(). deps.route is Forge's
 // `route` template tag (escapes interpolated values).
-export function createWhyResolved({ requestJira, route, matchWithAi }) {
+export function createWhyResolved({
+  requestJira,
+  route,
+  matchWithAi,
+  loadKnown,
+}) {
   async function resolveSiteUrl(issueSelf, ctx) {
     const fromSelf = siteOrigin(issueSelf);
     if (fromSelf) return fromSelf;
@@ -442,9 +495,9 @@ export function createWhyResolved({ requestJira, route, matchWithAi }) {
   // One Jira search. 401/403 => { denied } (treated as "not found");
   // anything else unexpected is logged loudly and surfaced as { failed },
   // NOT silently turned into "no results".
-  async function searchIssues(jql, maxResults) {
+  async function searchIssues(jql, maxResults, withComments = false) {
     const res = await requestJira(
-      route`/rest/api/3/search/jql?jql=${jql}&maxResults=${maxResults}&fields=summary,status,description`,
+      route`/rest/api/3/search/jql?jql=${jql}&maxResults=${maxResults}&fields=${withComments ? "summary,status,description,comment" : "summary,status,description"}`,
     );
     if (res.status === 401 || res.status === 403) return { denied: true };
     if (!res.ok) {
@@ -470,7 +523,7 @@ export function createWhyResolved({ requestJira, route, matchWithAi }) {
     // Retrieval: everything here runs as the asking user, so the pool can
     // only contain issues they are allowed to see.
     const [text, recent] = await Promise.all([
-      searchIssues(buildSearchJql(query), SEARCH_POOL),
+      searchIssues(buildSearchJql(query), SEARCH_POOL, true),
       searchIssues(RECENT_JQL, RECENT_POOL),
     ]);
     if (text.denied || recent.denied) return notFoundResult();
@@ -478,8 +531,21 @@ export function createWhyResolved({ requestJira, route, matchWithAi }) {
     const textIssues = text.issues || [];
     const recentIssues = recent.issues || [];
 
+    // Recuerdo's own explanations of these issues (from the panel's cache).
+    let known = new Map();
+    if (loadKnown) {
+      try {
+        const keys = [
+          ...new Set([...textIssues, ...recentIssues].map((i) => i.key)),
+        ].slice(0, MAX_POOL);
+        known = (await loadKnown(keys)) || new Map();
+      } catch (err) {
+        console.warn("Rovo could not load Recuerdo summaries:", err.message);
+      }
+    }
+
     // Selection: the AI reads the user's message against the pool.
-    const pool = mergePool(textIssues, recentIssues);
+    const pool = mergePool(textIssues, recentIssues, known);
     let candidates = null;
     let ai = "off";
     if (matchWithAi && pool.length > 0) {
@@ -504,16 +570,22 @@ export function createWhyResolved({ requestJira, route, matchWithAi }) {
     // nothing but Jira's full-text search did (the words may sit in a comment
     // the AI couldn't see) -> offer those hits; the user confirms anyway.
     if (candidates === null) {
-      candidates = rankCandidates(terms, textIssues, { keepUnscored: true });
+      candidates = rankCandidates(terms, textIssues, {
+        keepUnscored: true,
+        known,
+      });
       if (candidates.length === 0)
-        candidates = rankCandidates(terms, recentIssues);
+        candidates = rankCandidates(terms, recentIssues, { known });
     } else if (candidates.length === 0 && textIssues.length > 0) {
-      candidates = rankCandidates(terms, textIssues, { keepUnscored: true });
+      candidates = rankCandidates(terms, textIssues, {
+        keepUnscored: true,
+        known,
+      });
     }
 
     // Counts only (no user text) so `forge logs` can explain a miss.
     console.log(
-      `Rovo lookup: terms=${terms.length} textHits=${textIssues.length} recent=${recentIssues.length} pool=${pool.length} ai=${ai} candidates=${candidates.length}`,
+      `Rovo lookup: terms=${terms.length} textHits=${textIssues.length} recent=${recentIssues.length} known=${known.size} pool=${pool.length} ai=${ai} candidates=${candidates.length}`,
     );
 
     const top = candidates.slice(0, MAX_CANDIDATES);

@@ -8,6 +8,7 @@ import ForgeReconciler, {
   Heading,
   Button,
   LinkButton,
+  Link,
   Pressable,
   Icon,
   Modal,
@@ -252,6 +253,8 @@ const App = () => {
   const [liveSelection, setLiveSelection] = useState(null);
 
   // Feature 2: In-Panel Chat State
+  const [seeding, setSeeding] = useState(false);
+  const [seedResult, setSeedResult] = useState(null);
   const [isChatOpen, setIsChatOpen] = useState(false);
   const [chatMessages, setChatMessages] = useState([]);
   const [chatInput, setChatInput] = useState("");
@@ -282,6 +285,24 @@ const App = () => {
       },
     );
   }, []);
+
+  // Creates four labelled sample issues in this project (as the clicking user).
+  const handleSeedDemo = useCallback(async () => {
+    if (!issueKey) return;
+    setSeeding(true);
+    try {
+      setSeedResult(await invoke("seedDemoData", { issueKey }));
+    } catch (err) {
+      console.error("seedDemoData failed:", err);
+      setSeedResult({
+        status: "error",
+        message: "Couldn't create the sample data just now.",
+        issues: [],
+      });
+    } finally {
+      setSeeding(false);
+    }
+  }, [issueKey]);
 
   const loadChatHistory = useCallback((key) => {
     invoke("getChatHistory", { issueKey: key }).then((res) => {
@@ -529,9 +550,60 @@ const App = () => {
             </SectionMessage>
           )}
           {!context.aiHeading && !context.aiError && (
-            <Text>
-              No description, comments, or activity available to summarize.
-            </Text>
+            <Stack space="space.100">
+              <Text>
+                No description, comments, or activity available to summarize.
+              </Text>
+              <Text size="small" color="color.text.subtle">
+                New to Recuerdo? Create four labelled sample issues in this
+                project and see it work.
+              </Text>
+              <Inline>
+                <Button onClick={handleSeedDemo} isDisabled={seeding}>
+                  {seeding ? "Creating sample issues..." : "Load sample data"}
+                </Button>
+              </Inline>
+              {seedResult && (
+                <SectionMessage
+                  appearance={
+                    seedResult.status === "created" ||
+                    seedResult.status === "exists"
+                      ? "success"
+                      : "warning"
+                  }
+                  title={
+                    seedResult.status === "created"
+                      ? "Sample issues created"
+                      : seedResult.status === "exists"
+                        ? "Sample issues already exist in this project"
+                        : "Couldn't create sample issues"
+                  }
+                >
+                  <Stack space="space.075">
+                    {seedResult.message && <Text>{seedResult.message}</Text>}
+                    {(seedResult.issues || []).length > 0 && (
+                      <Text>
+                        Open one, then click Refresh in the Recuerdo panel:
+                      </Text>
+                    )}
+                    {(seedResult.issues || []).map((item) => (
+                      <Link
+                        key={item.key}
+                        href={`${siteUrl}/browse/${item.key}`}
+                        openNewTab
+                      >
+                        {item.key} {item.summary}
+                      </Link>
+                    ))}
+                    {(seedResult.notes || []).map((note, i) => (
+                      <Text key={i} size="small" color="color.text.subtle">
+                        {note}
+                      </Text>
+                    ))}
+                  </Stack>
+                </SectionMessage>
+              )}
+            </Stack>
           )}
         </Stack>
       )}

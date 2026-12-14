@@ -1214,7 +1214,7 @@ async function runAllTests() {
   ).replace(/\r\n/g, "\n");
 
   // Fake Jira: `routes` maps a path prefix to { status, body }. Every call is recorded.
-  function makeRovo(routes, matchWithAi) {
+  function makeRovo(routes, matchWithAi, loadKnown) {
     const calls = [];
     const route = (strings, ...vals) =>
       strings.reduce(
@@ -1238,7 +1238,7 @@ async function runAllTests() {
       };
     };
     return {
-      run: rv.createWhyResolved({ requestJira, route, matchWithAi }),
+      run: rv.createWhyResolved({ requestJira, route, matchWithAi, loadKnown }),
       calls,
     };
   }
@@ -1914,6 +1914,158 @@ async function runAllTests() {
     },
   );
 
+  // ---- Recuerdo's own memory: cached panel explanations as search evidence ----
+  const cachedRjd2 = {
+    heading: "Token cache TTL mismatch",
+    body: [
+      {
+        type: "paragraph",
+        text: "Intermittent 401 errors [1] came from the auth token cache TTL (10 min) not matching the mobile refresh interval (15 min).",
+      },
+      { type: "bullets", items: ["Restored the TTL to 30 minutes [2]"] },
+    ],
+    citations: [],
+  };
+  const bareRjd2 = mk("RJD-2", "auth issue", ""); // title and description say nothing about 401
+
+  test("cached explanation -> plain text for search: markers stripped, clipped, empty when absent", () => {
+    const t = rv.knownSummaryText(cachedRjd2);
+    assert.ok(
+      t.startsWith(
+        "Token cache TTL mismatch. Intermittent 401 errors came from",
+      ),
+    );
+    assert.ok(!/\[\d+\]/.test(t));
+    assert.ok(
+      rv.knownSummaryText({
+        heading: "H",
+        body: [{ type: "paragraph", text: "x".repeat(2000) }],
+      }).length <= 321,
+    );
+    assert.equal(rv.knownSummaryText(null), "");
+    assert.equal(rv.knownSummaryText({ heading: null, body: [] }), "");
+  });
+
+  test("the Rovo cache key stays in step with the panel's cache key", () => {
+    assert.equal(rv.summaryCacheKey("RJD-2"), "ai-summary#RJD-2");
+    const resolverSource = readFileSync(
+      new URL("../src/resolvers/index.js", import.meta.url),
+      "utf8",
+    );
+    assert.ok(
+      resolverSource.includes("return `ai-summary#${issueKey}`;"),
+      "resolver cacheKeyFor() changed; update summaryCacheKey()",
+    );
+  });
+
+  await testAsync(
+    "REGRESSION: an issue whose details live only in Recuerdo's cached explanation is found (AI sees it)",
+    async () => {
+      let seen = null;
+      const known = new Map([["RJD-2", rv.knownSummaryText(cachedRjd2)]]);
+      const ai = async (q, pool) => {
+        seen = pool;
+        return [{ key: "RJD-2", reason: "its summary mentions 401 errors" }];
+      };
+      const { run } = makeRovo(
+        {
+          "/rest/api/3/search/jql": (path) => ({
+            body: { issues: path.includes("text") ? [] : [LOGO, bareRjd2] },
+          }),
+        },
+        ai,
+        async () => known,
+      );
+      const r = await run({ query: "Which ticket has 401 errors?" });
+      assert.equal(r.status, "needs_clarification");
+      assert.deepEqual(
+        r.candidates.map((c) => c.key),
+        ["RJD-2"],
+      );
+      const prompt = rv.buildMatchPrompt("Which ticket has 401 errors?", seen);
+      assert.ok(prompt.includes("Recuerdo summary: Token cache TTL mismatch"));
+      assert.ok(prompt.includes("401 errors"));
+    },
+  );
+
+  await testAsync(
+    "REGRESSION: with the AI down, keyword ranking still finds it through the cached explanation",
+    async () => {
+      const known = new Map([["RJD-2", rv.knownSummaryText(cachedRjd2)]]);
+      const { run } = makeRovo(
+        {
+          "/rest/api/3/search/jql": (path) => ({
+            body: { issues: path.includes("text") ? [] : [LOGO, bareRjd2] },
+          }),
+        },
+        async () => {
+          throw new Error("down");
+        },
+        async () => known,
+      );
+      const r = await run({ query: "Which ticket has 401 errors?" });
+      assert.equal(r.status, "needs_clarification");
+      assert.deepEqual(
+        r.candidates.map((c) => c.key),
+        ["RJD-2"],
+      );
+    },
+  );
+
+  await testAsync(
+    "recent comments of full-text hits reach the AI; a failing cache read is tolerated",
+    async () => {
+      const withComment = {
+        ...mk("RJD-3", "Flaky login", "no code here"),
+        fields: {
+          ...mk("RJD-3", "Flaky login", "no code here").fields,
+          comment: {
+            comments: [
+              {
+                body: adf("Seeing 401 responses from the auth API"),
+                created: "2026-12-01T10:00:00.000+0000",
+              },
+            ],
+          },
+        },
+      };
+      let seen = null;
+      const ai = async (q, pool) => {
+        seen = pool;
+        return [{ key: "RJD-3", reason: "comment mentions 401" }];
+      };
+      const { run, calls } = makeRovo(
+        {
+          "/rest/api/3/search/jql": (path) => ({
+            body: { issues: path.includes("text") ? [withComment] : [LOGO] },
+          }),
+        },
+        ai,
+        async () => {
+          throw new Error("kvs down");
+        },
+      );
+      const r = await run({ query: "which ticket has 401 errors" });
+      assert.deepEqual(
+        r.candidates.map((c) => c.key),
+        ["RJD-3"],
+      );
+      assert.ok(
+        rv
+          .buildMatchPrompt("q", seen)
+          .includes("Comments: Seeing 401 responses from the auth API"),
+      );
+      assert.ok(
+        calls.some(
+          (c) =>
+            c.includes("fields=summary%2Cstatus%2Cdescription%2Ccomment") ||
+            c.includes("fields=summary,status,description,comment"),
+        ),
+        "text search asks for comments",
+      );
+    },
+  );
+
   await testAsync(
     "infrastructure failures give a temporary-error reply, never a permission message",
     async () => {
@@ -1966,6 +2118,478 @@ async function runAllTests() {
     assert.ok(manifestText.includes("handler: rovo.whyResolved"));
     assert.ok(manifestText.includes("key: recuerdo-hello-world-issue-panel"));
     assert.ok(manifestText.includes("handler: index.handler"));
+  });
+
+  // --- Suite 12: One-click sample data (real module; Jira is a fake, asUser-only) ---
+  console.log("\nSuite 12: Sample Data");
+  const dd = await import("../src/lib/demoData.js");
+  const demoSource = readFileSync(
+    new URL("../src/lib/demoData.js", import.meta.url),
+    "utf8",
+  );
+
+  // Fake Jira with realistic behaviour. `over(method, path, body)` may return a response to override the default.
+  function makeSeed(
+    over = () => null,
+    { issueTypes, linkTypes, existing = [], projects } = {},
+  ) {
+    const log = [];
+    let n = 0;
+    const route = (strings, ...vals) =>
+      strings.reduce(
+        (a, c, i) =>
+          a + c + (i < vals.length ? encodeURIComponent(vals[i]) : ""),
+        "",
+      );
+    const requestJira = async (path, init = {}) => {
+      const method = init.method || "GET";
+      const body = init.body ? JSON.parse(init.body) : null;
+      log.push({ method, path, body });
+      let r = over(method, path, body);
+      if (!r) {
+        if (method === "GET" && path.startsWith("/rest/api/3/search/jql"))
+          r = { status: 200, body: { issues: existing } };
+        else if (
+          method === "GET" &&
+          path.startsWith("/rest/api/3/project/search")
+        )
+          r = {
+            status: 200,
+            body: {
+              values: projects || [{ key: "RJD", name: "Recuerdo Jira Dev" }],
+            },
+          };
+        else if (method === "GET" && path.startsWith("/rest/api/3/project/"))
+          r = {
+            status: 200,
+            body: {
+              issueTypes: issueTypes || [
+                { name: "Epic" },
+                { name: "Task" },
+                { name: "Sub-task", subtask: true },
+              ],
+            },
+          };
+        else if (method === "GET" && path === "/rest/api/3/issueLinkType")
+          r = {
+            status: 200,
+            body: {
+              issueLinkTypes: linkTypes || [
+                { name: "Blocks" },
+                { name: "Relates" },
+              ],
+            },
+          };
+        else if (method === "POST" && path === "/rest/api/3/issue")
+          r = { status: 201, body: { key: `RJD-${100 + ++n}` } };
+        else if (method === "POST" && path.endsWith("/comment"))
+          r = { status: 201, body: { id: "1" } };
+        else if (method === "POST" && path === "/rest/api/3/issueLink")
+          r = { status: 201 }; // Jira: empty body
+        else if (method === "GET" && path.endsWith("/transitions"))
+          r = {
+            status: 200,
+            body: {
+              transitions: [
+                { id: "21", to: { name: "In Progress" } },
+                {
+                  id: "31",
+                  to: { name: "Done", statusCategory: { key: "done" } },
+                },
+              ],
+            },
+          };
+        else if (method === "POST" && path.endsWith("/transitions"))
+          r = { status: 204 }; // Jira: empty body
+        else r = { status: 404 };
+      }
+      const { status, body: rb } = r;
+      return {
+        status,
+        ok: status >= 200 && status < 300,
+        json: async () => rb || {},
+        text: async () => (rb ? JSON.stringify(rb) : ""),
+      };
+    };
+    return { seed: dd.createSeedDemoData({ requestJira, route }), log };
+  }
+
+  await testAsync(
+    "creates four labelled sample issues in the SAME project, with comments, one link, three resolved",
+    async () => {
+      const { seed, log } = makeSeed();
+      const r = await seed("RJD-2");
+      assert.equal(r.status, "created");
+      assert.deepEqual(
+        r.issues.map((i) => i.summary),
+        dd.DEMO_ISSUES.map((i) => i.summary),
+      );
+      assert.deepEqual(
+        r.issues.map((i) => i.resolved),
+        [true, true, true, false],
+      );
+      const creates = log.filter(
+        (l) => l.method === "POST" && l.path === "/rest/api/3/issue",
+      );
+      assert.equal(creates.length, 4);
+      assert.ok(
+        creates.every(
+          (c) =>
+            c.body.fields.project.key === "RJD" &&
+            c.body.fields.issuetype.name === "Task" &&
+            c.body.fields.labels[0] === "recuerdo-demo",
+        ),
+      );
+      assert.equal(
+        log.filter((l) => l.path.endsWith("/comment")).length,
+        2 + 3 + 3 + 2,
+      );
+      const links = log.filter((l) => l.path === "/rest/api/3/issueLink");
+      assert.equal(links.length, 1);
+      assert.equal(links[0].body.type.name, "Relates");
+      assert.deepEqual(
+        [links[0].body.inwardIssue.key, links[0].body.outwardIssue.key],
+        ["RJD-102", "RJD-101"],
+      );
+      assert.equal(
+        log.filter(
+          (l) => l.method === "POST" && l.path.endsWith("/transitions"),
+        ).length,
+        3,
+      );
+      assert.deepEqual(r.notes, []);
+    },
+  );
+
+  await testAsync(
+    "never duplicates: existing sample issues are returned and nothing is written",
+    async () => {
+      const { seed, log } = makeSeed(() => null, {
+        existing: [
+          {
+            key: "RJD-9",
+            fields: { summary: "Checkout times out under load" },
+          },
+        ],
+      });
+      const r = await seed("RJD-1");
+      assert.equal(r.status, "exists");
+      assert.deepEqual(r.issues, [
+        { key: "RJD-9", summary: "Checkout times out under load" },
+      ]);
+      assert.equal(log.filter((l) => l.method === "POST").length, 0);
+    },
+  );
+
+  await testAsync(
+    "PERMISSIONS: a user who cannot create issues gets a clear message and nothing is created",
+    async () => {
+      const { seed, log } = makeSeed((m, p) =>
+        m === "POST" && p === "/rest/api/3/issue" ? { status: 403 } : null,
+      );
+      const r = await seed("RJD-2");
+      assert.equal(r.status, "forbidden");
+      assert.ok(r.message.includes("permission"));
+      assert.equal(
+        log.filter((l) => l.path === "/rest/api/3/issue" && l.method === "POST")
+          .length,
+        1,
+        "stops at the first refusal",
+      );
+      const noRead = await makeSeed((m, p) =>
+        p.startsWith("/rest/api/3/search/jql") ? { status: 403 } : null,
+      ).seed("RJD-2");
+      assert.equal(noRead.status, "forbidden");
+    },
+  );
+
+  await testAsync(
+    "OVERVIEW FLOW: no open issue -> uses the first project the user can create issues in",
+    async () => {
+      const t = makeSeed(() => null, {
+        projects: [
+          { key: "OLD", archived: true },
+          { key: "web", name: "Website" },
+          { key: "OPS" },
+        ],
+      });
+      const r = await t.seed({});
+      assert.equal(r.status, "created");
+      assert.equal(
+        r.projectKey,
+        "WEB",
+        "skips archived, uses the first usable project",
+      );
+      assert.ok(
+        t.log.some((l) =>
+          l.path.startsWith("/rest/api/3/project/search?action=create"),
+        ),
+        "asks Jira which projects the user may create in",
+      );
+      const creates = t.log.filter(
+        (l) => l.method === "POST" && l.path === "/rest/api/3/issue",
+      );
+      assert.equal(creates.length, 4);
+      assert.ok(creates.every((c) => c.body.fields.project.key === "WEB"));
+      assert.equal(
+        (await makeSeed().seed()).status,
+        "created",
+        "calling with no argument works too",
+      );
+    },
+  );
+
+  await testAsync(
+    "OVERVIEW FLOW: a brand-new site with no project, or a failing project lookup, is explained clearly",
+    async () => {
+      let t = makeSeed(() => null, { projects: [] });
+      let r = await t.seed({});
+      assert.equal(r.status, "no-project");
+      assert.ok(r.message.includes("Create a project"));
+      assert.equal(t.log.filter((l) => l.method === "POST").length, 0);
+      t = makeSeed((m, p) =>
+        p.startsWith("/rest/api/3/project/search") ? { status: 500 } : null,
+      );
+      assert.equal((await t.seed({})).status, "error");
+    },
+  );
+
+  await testAsync(
+    "an issue key still targets that issue's own project, and results always name the project",
+    async () => {
+      const { seed } = makeSeed(() => null, { projects: [{ key: "OTHER" }] });
+      const r = await seed({ issueKey: "RJD-2" });
+      assert.equal(r.projectKey, "RJD");
+      const again = await makeSeed(() => null, {
+        existing: [{ key: "RJD-9", fields: { summary: "x" } }],
+      }).seed({ issueKey: "RJD-2" });
+      assert.equal(again.projectKey, "RJD");
+    },
+  );
+
+  test("adapts to the project: issue type and link type choices", () => {
+    assert.equal(
+      dd.pickIssueType([
+        { name: "Sub-task", subtask: true },
+        { name: "Story" },
+        { name: "Bug" },
+      ]),
+      "Story",
+    );
+    assert.equal(
+      dd.pickIssueType([
+        { name: "Sub-task", subtask: true },
+        { name: "Incident" },
+      ]),
+      "Incident",
+    );
+    assert.equal(dd.pickIssueType([{ name: "Sub-task", subtask: true }]), null);
+    assert.equal(dd.pickIssueType(undefined), null);
+    assert.equal(
+      dd.pickLinkType([{ name: "Blocks" }, { name: "Relates" }]),
+      "Relates",
+    );
+    assert.equal(
+      dd.pickLinkType([{ name: "Blocks" }, { name: "Related work" }]),
+      "Related work",
+    );
+    assert.equal(dd.pickLinkType([]), null);
+    assert.equal(
+      dd.pickDoneTransition([
+        { id: "1", to: { name: "Shipped", statusCategory: { key: "done" } } },
+      ]).id,
+      "1",
+    );
+    assert.equal(
+      dd.pickDoneTransition([{ id: "2", to: { name: "In Progress" } }]),
+      null,
+    );
+  });
+
+  await testAsync(
+    "a project with no usable issue type, or an unreadable project, fails clearly without writing",
+    async () => {
+      let t = makeSeed(() => null, {
+        issueTypes: [{ name: "Sub-task", subtask: true }],
+      });
+      assert.equal((await t.seed("RJD-2")).status, "error");
+      assert.equal(t.log.filter((l) => l.method === "POST").length, 0);
+      t = makeSeed((m, p) =>
+        p.startsWith("/rest/api/3/project/") ? { status: 500 } : null,
+      );
+      assert.equal((await t.seed("RJD-2")).status, "error");
+    },
+  );
+
+  await testAsync(
+    "partial failures are reported honestly: a 400 stops with what was created; no Done transition or link type is a note",
+    async () => {
+      let count = 0;
+      let t = makeSeed((m, p) =>
+        m === "POST" && p === "/rest/api/3/issue" && ++count === 3
+          ? { status: 400 }
+          : null,
+      );
+      let r = await t.seed("RJD-2");
+      assert.equal(r.status, "error");
+      assert.ok(r.message.includes("extra fields"));
+      assert.equal(
+        r.issues.length,
+        2,
+        "the two already created are still reported",
+      );
+
+      t = makeSeed(
+        (m, p) =>
+          p.endsWith("/transitions") && m === "GET"
+            ? {
+                status: 200,
+                body: {
+                  transitions: [{ id: "1", to: { name: "In Progress" } }],
+                },
+              }
+            : null,
+        { linkTypes: [] },
+      );
+      r = await t.seed("RJD-2");
+      assert.equal(r.status, "created");
+      assert.ok(r.issues.every((i) => i.resolved === false));
+      assert.ok(r.notes.some((x) => x.includes("no issue link types")));
+      assert.ok(r.notes.some((x) => x.includes("stays open")));
+    },
+  );
+
+  await testAsync("only well-formed issue keys are accepted", async () => {
+    assert.equal(dd.projectKeyFromIssueKey("RJD-2"), "RJD");
+    assert.equal(dd.projectKeyFromIssueKey("rjd-2"), "RJD");
+    for (const bad of [
+      "",
+      "nodash",
+      '"; DROP-1',
+      "A B-1",
+      "-5",
+      "RJD-",
+      "RJD-x",
+      "RJD-2; DROP",
+      null,
+      undefined,
+    ])
+      assert.equal(dd.projectKeyFromIssueKey(bad), null, String(bad));
+    assert.equal((await makeSeed().seed("???-1")).status, "error");
+  });
+
+  test("SECURITY: sample-data code never uses the app identity", () => {
+    const code = demoSource
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/\/\/.*$/gm, "");
+    assert.ok(!/asApp/.test(code));
+    assert.ok(!/safeRequestJira/.test(code));
+  });
+
+  // --- Suite 13: Overview page logic ---
+  console.log("\nSuite 13: Overview Page");
+  const ov = await import("../src/lib/overviewData.js");
+  const NOW = Date.parse("2026-12-12T12:00:00Z");
+  const iso = (daysAgo) => new Date(NOW - daysAgo * 86400000).toISOString();
+  const ovIssue = (key, summary, cat, statusName, daysAgo, extra = {}) => ({
+    key,
+    fields: {
+      summary,
+      status: { name: statusName, statusCategory: { key: cat } },
+      updated: iso(daysAgo),
+      project: { key: key.split("-")[0] },
+      ...extra,
+    },
+  });
+
+  test("splits open and resolved; open sorted most-neglected first; resolved newest first", () => {
+    const o = ov.buildOverview(
+      [
+        ovIssue("A-1", "fresh open", "indeterminate", "In Progress", 1),
+        ovIssue("A-2", "old open", "new", "To Do", 30),
+        ovIssue("A-3", "done recently", "done", "Done", 2, {
+          resolution: { name: "Fixed" },
+        }),
+        ovIssue("A-4", "done earlier", "done", "Done", 20),
+      ],
+      new Map(),
+      NOW,
+    );
+    assert.deepEqual(
+      o.open.map((r) => r.key),
+      ["A-2", "A-1"],
+    );
+    assert.deepEqual(
+      o.resolved.map((r) => r.key),
+      ["A-3", "A-4"],
+    );
+    assert.deepEqual(o.totals, {
+      open: 2,
+      resolved: 2,
+      stale: 1,
+      explained: 0,
+    });
+    assert.equal(o.open[0].stale, true);
+    assert.equal(o.open[1].stale, false);
+    assert.equal(o.resolved[0].resolution, "Fixed");
+    assert.equal(o.state, "ok");
+  });
+
+  test("shows Recuerdo's own explanation, link counts and clean dates", () => {
+    const o = ov.buildOverview(
+      [
+        ovIssue("A-1", "t", "done", "Done", 3, {
+          parent: { key: "A-0", fields: { summary: "epic" } },
+          issuelinks: [
+            {
+              type: { outward: "blocks" },
+              outwardIssue: { key: "A-9", fields: { summary: "x" } },
+            },
+          ],
+        }),
+      ],
+      new Map([["A-1", "Token cache TTL mismatch"]]),
+      NOW,
+    );
+    assert.equal(o.resolved[0].headline, "Token cache TTL mismatch");
+    assert.equal(o.resolved[0].linkCount, 2);
+    assert.equal(o.resolved[0].updated, "2026-12-09");
+    assert.equal(o.totals.explained, 1);
+  });
+
+  test("caps the lists and says when the scan was capped; tolerates junk and empty input", () => {
+    const many = Array.from({ length: 60 }, (_, i) =>
+      ovIssue(
+        `K-${i}`,
+        "s",
+        i % 2 ? "done" : "new",
+        i % 2 ? "Done" : "To Do",
+        i,
+      ),
+    );
+    const o = ov.buildOverview(many, new Map(), NOW);
+    assert.equal(o.open.length, ov.LIST_LIMIT);
+    assert.equal(o.openTruncated, true);
+    assert.equal(o.scanLimitReached, true);
+    assert.equal(o.totals.open, 30);
+    const empty = ov.buildOverview([], new Map(), NOW);
+    assert.deepEqual(empty.totals, {
+      open: 0,
+      resolved: 0,
+      stale: 0,
+      explained: 0,
+    });
+    assert.equal(empty.scanLimitReached, false);
+    assert.equal(ov.buildOverview(undefined, undefined, NOW).state, "ok");
+    assert.equal(
+      ov.buildOverview([null, {}, { key: "X-1" }], new Map(), NOW).totals.open,
+      1,
+    ); // missing fields don't crash
+  });
+
+  test("overview query is bounded to recent issues", () => {
+    assert.equal(ov.OVERVIEW_JQL, "updated >= -90d ORDER BY updated DESC");
+    assert.equal(ov.overviewError("x").state, "error");
   });
 
   console.log(`\n================ TEST SUMMARY ================`);
