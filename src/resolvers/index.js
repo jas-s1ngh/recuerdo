@@ -20,6 +20,13 @@ import {
 } from "../lib/bitbucketPRs.js";
 import { createSeedDemoData } from "../lib/demoData.js";
 import {
+  ALL_SOURCES,
+  scopeIds,
+  scopeVisibleTo,
+  isSelfContained,
+  filterVisibleMessages,
+} from "../lib/visibility.js";
+import {
   buildOverview,
   overviewError,
   OVERVIEW_JQL,
@@ -40,6 +47,13 @@ function cacheKeyFor(issueKey) {
 function selectionKeyFor(issueKey) {
   return `source-selection#${issueKey}`;
 }
+
+// Retention. Recuerdo stores no user names or account IDs. Cached explanations
+// (which can contain names that appear in issue text) and fetched pull request
+// details expire after 24 hours; the shared panel chat (no author identity)
+// expires after 7 days. Forge deletes expired entries automatically.
+const CACHE_TTL = { unit: "HOURS", value: 24 };
+const CHAT_TTL = { unit: "DAYS", value: 7 };
 
 // Cache key for a given issue's shared conversation history.
 // Shared across all team members who open this issue (shared institutional memory).
@@ -521,7 +535,11 @@ async function fetchBitbucketPullRequest(ref) {
         `Bitbucket PR ${ref.workspace}/${ref.repo}#${ref.id} not accessible (${res.status}); skipping`,
       );
       try {
-        await kvs.set(cacheKey, { fetchedAt: Date.now(), inaccessible: true });
+        await kvs.set(
+          cacheKey,
+          { fetchedAt: Date.now(), inaccessible: true },
+          { ttl: CACHE_TTL },
+        );
       } catch (err) {
         console.warn("Bitbucket PR cache write failed:", err.message);
       }
@@ -549,7 +567,11 @@ async function fetchBitbucketPullRequest(ref) {
     const pr = normalizePullRequest(ref, data, mergeMessage);
     if (!pr) return null;
     try {
-      await kvs.set(cacheKey, { fetchedAt: Date.now(), pr });
+      await kvs.set(
+        cacheKey,
+        { fetchedAt: Date.now(), pr },
+        { ttl: CACHE_TTL },
+      );
     } catch (err) {
       console.warn("Bitbucket PR cache write failed:", err.message);
     }
@@ -735,7 +757,23 @@ resolver.define("getIssueContext", async (req) => {
       linkedIssues,
       pullRequests,
     });
-    const cached = await kvs.get(cacheKey);
+    const cachedRaw = await kvs.get(cacheKey);
+    // Privacy: a stored explanation may have used linked issues, Confluence
+    // pages or pull requests that only the person who generated it could see.
+    // Serve it only to someone who can see every one of them; otherwise treat
+    // it as absent so this viewer gets one built from what THEY can see.
+    const viewerCanSee = new Set(
+      scopeIds({
+        selection: ALL_SOURCES,
+        linkedIssues,
+        confluencePages,
+        pullRequests,
+      }),
+    );
+    const cached =
+      cachedRaw && scopeVisibleTo(cachedRaw.scope, viewerCanSee)
+        ? cachedRaw
+        : null;
     let aiResult;
     // The selection that actually produced aiResult — starts as a guess
     // but is corrected below once we know whether we're serving cached or
@@ -811,8 +849,14 @@ resolver.define("getIssueContext", async (req) => {
             ...aiResult,
             fingerprint: currentFingerprint,
             selection,
+            scope: scopeIds({
+              selection,
+              linkedIssues,
+              confluencePages,
+              pullRequests,
+            }),
           };
-          await kvs.set(cacheKey, aiResult);
+          await kvs.set(cacheKey, aiResult, { ttl: CACHE_TTL });
         }
       }
       appliedSelection = selection;
@@ -1259,22 +1303,53 @@ function buildChatPrompt({
 // Chat Resolver Definitions (Shared Institutional Memory)
 // --------------------------------------------------------------------------
 
+// Can the person making this request see this source? Checked AS THEM, so
+// Jira and Confluence decide. Anything unknown is treated as not visible.
+async function canViewerSeeSource(id) {
+  try {
+    if (id.startsWith("issue:")) {
+      const res = await api
+        .asUser()
+        .requestJira(route`/rest/api/3/issue/${id.slice(6)}?fields=summary`, {
+          headers: { Accept: "application/json" },
+        });
+      return res.ok;
+    }
+    if (id.startsWith("page:")) {
+      const res = await api
+        .asUser()
+        .requestConfluence(route`/wiki/api/v2/pages/${id.slice(5)}`, {
+          headers: { Accept: "application/json" },
+        });
+      return res.ok;
+    }
+    // Pull requests are read for the whole app through Bitbucket's public API
+    // (or an app-wide token the owner chose), not per person.
+    if (id.startsWith("pr:")) return true;
+  } catch (err) {
+    console.warn("Source visibility check failed:", err.message);
+  }
+  return false;
+}
+
 resolver.define("getChatHistory", async (req) => {
   const { issueKey } = req.payload;
   if (!issueKey) return { messages: [] };
   const history = await kvs.get(chatKeyFor(issueKey));
-  return { messages: Array.isArray(history) ? history : [] };
+  // Show each saved answer only if THIS person can see every source it used.
+  const messages = await filterVisibleMessages(history, canViewerSeeSource);
+  return { messages };
 });
 
 resolver.define("clearChatHistory", async (req) => {
   const { issueKey } = req.payload;
   if (!issueKey) return { success: false, messages: [] };
-  await kvs.set(chatKeyFor(issueKey), []);
+  await kvs.set(chatKeyFor(issueKey), [], { ttl: CHAT_TTL });
   return { success: true, messages: [] };
 });
 
 resolver.define("sendChatMessage", async (req) => {
-  const { issueKey, question, userName, accountId } = req.payload;
+  const { issueKey, question } = req.payload;
   if (!issueKey || !question || !question.trim()) {
     return { error: "Missing issueKey or question" };
   }
@@ -1354,32 +1429,15 @@ resolver.define("sendChatMessage", async (req) => {
     }
 
     // Resolve the sender's real display name from Jira so the chat always shows
-    // the actual person's name (e.g. "Jaskirat Singh") instead of a generic "You".
-    const resolvedAccountId = accountId || req.context?.accountId || null;
-    let resolvedName = userName || "You";
-    if (resolvedAccountId) {
-      try {
-        const userRes = await safeRequestJira(
-          route`/rest/api/3/user?accountId=${resolvedAccountId}`,
-        );
-        if (userRes.ok) {
-          const userData = await userRes.json();
-          if (userData.displayName) {
-            resolvedName = userData.displayName;
-          }
-        }
-      } catch (_e) {
-        // fall back to whatever was passed from the frontend
-      }
-    }
-
+    // Privacy: the shared chat deliberately stores NO author name or account
+    // ID. The sender sees "You" while chatting; saved messages say "Team member".
     const now = new Date().toISOString();
     const userMsg = {
       id: `u-${Date.now()}`,
-      authorName: resolvedName,
-      authorAccountId: resolvedAccountId,
+      authorName: "Team member",
       isUser: true,
       text: question.trim(),
+      scope: [],
       timestamp: now,
     };
 
@@ -1389,11 +1447,18 @@ resolver.define("sendChatMessage", async (req) => {
       isUser: false,
       text: data.reply || "No response generated.",
       citations: Array.isArray(data.citations) ? data.citations : [],
+      // Which restricted-capable sources this answer used (see visibility.js).
+      scope: scopeIds({
+        selection: chatSelection,
+        linkedIssues,
+        confluencePages,
+        pullRequests,
+      }),
       timestamp: new Date().toISOString(),
     };
 
     const updated = [...existingHistory, userMsg, aiMsg];
-    await kvs.set(chatKeyFor(issueKey), updated);
+    await kvs.set(chatKeyFor(issueKey), updated, { ttl: CHAT_TTL });
 
     return { messages: updated };
   } catch (err) {
@@ -1474,7 +1539,10 @@ resolver.define("getOverview", async () => {
       issues.map(async (issue) => {
         try {
           const record = await kvs.get(cacheKeyFor(issue.key));
-          if (record?.heading) headlines.set(issue.key, record.heading);
+          // Only self-contained explanations: one that used a linked or restricted
+          // source could reveal it to someone who cannot see that source.
+          if (record?.heading && isSelfContained(record))
+            headlines.set(issue.key, record.heading);
         } catch {
           /* no cached explanation */
         }

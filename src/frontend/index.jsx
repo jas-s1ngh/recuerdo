@@ -658,7 +658,7 @@ const App = () => {
                   : "";
 
                 // ── Helper: derive initials from a display name ──
-                // "Jaskirat Singh" → "JS", "You" → "Y", "Recuerdo" → "R"
+
                 const initials = (name) =>
                   (name || "?")
                     .split(" ")
@@ -671,7 +671,7 @@ const App = () => {
                   // ── RIGHT-SIDE: user message ──
                   // Desired layout: [Real Name text] ──spread── [pfp circle only]
                   // The name now comes from the resolver which fetches it from Jira
-                  // (e.g. "Jaskirat Singh"). The pfp is on the far right.
+
                   const name = msg.authorName || "You";
                   const abbr = initials(name);
                   return (

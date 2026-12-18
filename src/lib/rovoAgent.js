@@ -250,6 +250,9 @@ const MAX_KNOWN_CHARS = 320;
 export function knownSummaryText(record) {
   if (!record || typeof record.heading !== "string" || !record.heading.trim())
     return "";
+  // Only explanations built from the issue's own content: one that used a
+  // linked or restricted source could reveal it to someone who cannot see it.
+  if (!Array.isArray(record.scope) || record.scope.length > 0) return "";
   const parts = [record.heading.trim()];
   for (const block of Array.isArray(record.body) ? record.body : []) {
     if (block?.type === "paragraph" && typeof block.text === "string")

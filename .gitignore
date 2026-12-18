@@ -60,3 +60,4 @@ assets/
 test-assets/
 *.zip
 *.patch
+infra/

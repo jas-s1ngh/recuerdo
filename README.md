@@ -118,11 +118,20 @@ See [`infra/health-check/README.md`](infra/health-check/README.md).
 
 ### 9. Overview Page — What Is Going On Across Your Issues
 
-A **Recuerdo overview** page (Jira apps menu) shows, for the issues you can see from the last 90 days: how many are **still open**, how many **need a look** (open with no activity for 14+ days), and how many are **resolved**, with links to each issue, how many issues they are linked to, and Recuerdo's own one-line explanation wherever the panel has already explained an issue.
+A **Recuerdo** page in the Jira Apps menu shows, for the issues you can see from the last 90 days: how many are **still open**, how many **need a look** (open with no activity for 14+ days), and how many are **resolved**, with links to each issue, how many issues they are linked to, and Recuerdo's own one-line explanation wherever the panel has already explained an issue.
 
 ### 10. One-Click Sample Data
 
-On a brand-new site there is nothing to explain. Open **Recuerdo overview** and click **Load sample data** (or click it in the panel of an empty issue) to create four clearly labelled (`recuerdo-demo`) sample issues in a project you can create issues in: three resolved tickets with comments (two linked to each other, one "401 errors" story for the Rovo agent) and one still-open ticket. It runs **as the person who clicked**, only on that click, and never creates duplicates. This is the only feature that writes to Jira, which is why the app requests the `write:jira-work` scope.
+On a brand-new site there is nothing to explain. Open **Recuerdo** and click **Load sample data** (or click it in the panel of an empty issue) to create four clearly labelled (`recuerdo-demo`) sample issues in a project you can create issues in: three resolved tickets with comments (two linked to each other, one "401 errors" story for the Rovo agent) and one still-open ticket. It runs **as the person who clicked**, only on that click, and never creates duplicates. This is the only feature that writes to Jira, which is why the app requests the `write:jira-work` scope.
+
+### 11. Privacy by Design & a Narrow Agent
+
+- **No personal identifiers stored.** Recuerdo does not store user names, emails or account IDs. The shared panel chat does not record who asked.
+- **Everything expires.** Cached explanations and pull request details expire after 24 hours, the shared chat after 7 days (Forge deletes them automatically). Only per-issue "which sources are on" toggles persist.
+- **Shared results respect each person's access.** Every stored explanation and chat answer records which linked issues, Confluence pages and pull requests it was built from, and is shown only to someone who can see all of them. Anyone else gets one built from what they can see.
+- **Runs as the user.** Reads use the signed-in person's own permissions. The only write is the sample-data button, on click.
+- **The Rovo agent stays in its lane.** Its instructions limit it to questions about Jira issues. Anything else (general knowledge, harmful or adult topics, confidential information, who built the app, how it works internally) gets a fixed refusal, and it never states made-up facts about itself.
+- Full details: [`PRIVACY.md`](PRIVACY.md).
 
 ---
 
@@ -138,7 +147,7 @@ npm test
 npm run lint
 ```
 
-**Test Coverage (102 Automated Tests):**
+**Test Coverage (112 Automated Tests):**
 
 - ✔ Content fingerprint generation & change detection (edits, additions, status changes, attachments, Confluence docs).
 - ✔ Citation grouping parser (grouping `[1][2]`, handling whitespace, preserving delimiters).
@@ -152,6 +161,8 @@ npm run lint
 - ✔ Scheduled health check (runs the exact Lambda code from the CloudFormation template against a mocked proxy and SNS).
 - ✔ Sample data (started from the overview or from an issue; picks a project the user can create issues in; creates labelled issues in the right project, never duplicates, honest about permission errors and partial failures, adapts to the project's issue and link types, never uses the app identity).
 - ✔ Overview page (open / resolved / needs-a-look grouping, ordering, caps and honest truncation).
+- ✔ Visibility (a stored explanation or chat answer is shown only to someone who can see every source it used; legacy and unknown results are never shared).
+- ✔ Privacy and boundary guards (no author names or IDs stored, every cache expires, the agent never writes storage, the agent prompt's scope and refusal rules are present).
 - ✔ Rovo agent (key/context parsing, injection-safe search, identical not-found vs no-permission replies, AI-assisted candidate matching that can only pick from issues the user can see, fallback when the AI is unavailable, and a guard that fails the build if `asApp` ever appears in the agent code).
 
 ---
@@ -193,17 +204,11 @@ forge install --upgrade --site <your-domain>.atlassian.net --product jira --envi
 ### Using the app
 
 - **Issue panel:** open any Jira issue and find the **Recuerdo** panel. On an empty issue, click **Load sample data** to create demo issues.
-- **Overview page:** Jira's Apps menu → **Recuerdo overview**. Click **Load sample data** there to create demo issues in one click.
+- **Overview page:** Jira's Apps menu → **Recuerdo**. Click **Load sample data** there to create demo issues in one click.
 
-**Fastest way to see it (judges):** install from the link → Apps → **Recuerdo overview** → **Load sample data** → open **Checkout times out under load** → read the explanation in the Recuerdo panel → ask the Rovo agent _"Which ticket has 401 errors?"_. No variables, tokens or accounts to set up; the AI backend is already connected to the installed app.
+**Fastest way to see it (judges):** install from the link → Apps → **Recuerdo** → **Load sample data** → open **Checkout times out under load** → read the explanation in the Recuerdo panel → ask the Rovo agent _"Which ticket has 401 errors?"_. No variables, tokens or accounts to set up; the AI backend is already connected to the installed app.
 
 - **Rovo agent:** open Rovo chat in Jira, choose the **Recuerdo** agent, and ask _"Why was PROJ-123 resolved?"_ (Rovo must be enabled on the site).
-
-### AWS monitoring (optional but recommended)
-
-Deploy `infra/health-check/template.yaml` with CloudFormation — see [`infra/health-check/README.md`](infra/health-check/README.md).
-
----
 
 ## 📄 License
 
