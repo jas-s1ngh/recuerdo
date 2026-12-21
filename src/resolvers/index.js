@@ -1508,7 +1508,14 @@ const seedDemo = createSeedDemoData({ requestJira: requestJiraAsUser, route });
 
 resolver.define("seedDemoData", async (req) => {
   try {
-    return await seedDemo({ issueKey: req.payload?.issueKey });
+    const startedAt = Date.now();
+    const resume = req.payload?.resume;
+    return await seedDemo({
+      issueKey: req.payload?.issueKey,
+      projectKeyOverride: resume?.projectKey,
+      resume,
+      shouldPause: () => Date.now() - startedAt > 10000,
+    });
   } catch (err) {
     console.error("seedDemoData failed:", err.message);
     return {

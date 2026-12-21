@@ -291,7 +291,11 @@ const App = () => {
     if (!issueKey) return;
     setSeeding(true);
     try {
-      setSeedResult(await invoke("seedDemoData", { issueKey }));
+      let res = await invoke("seedDemoData", { issueKey });
+      while (res.status === "partial") {
+        res = await invoke("seedDemoData", { issueKey, resume: res.resume });
+      }
+      setSeedResult(res);
     } catch (err) {
       console.error("seedDemoData failed:", err);
       setSeedResult({

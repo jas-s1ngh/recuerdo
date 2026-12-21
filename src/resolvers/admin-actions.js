@@ -33,6 +33,9 @@ import { createSeedDemoData, DEMO_ISSUES } from "../lib/demoData.js";
 // blocking the rest of setup; see each function's own fallback below.
 
 const WELCOME_DONE_KEY = "welcome-setup-done";
+const PROGRESS_KEY = "welcome-setup-progress";
+// Leaves headroom under Forge's 25-second resolver limit.
+const TIME_BUDGET_MS = 10000;
 const JSON_HEADERS = {
   Accept: "application/json",
   "Content-Type": "application/json",
@@ -248,7 +251,8 @@ async function setUpDemoConfluence(requestedName) {
 export async function createDemoWorkspace(payload, deps) {
   const { requestJiraAsUser, prUrls } = deps;
 
-  const requestedName = isUsableProjectName(payload?.name)
+  const startedAt = Date.now();
+  let requestedName = isUsableProjectName(payload?.name)
     ? payload.name.trim()
     : DEFAULT_PROJECT_NAME;
 
@@ -265,32 +269,75 @@ export async function createDemoWorkspace(payload, deps) {
       };
     }
 
-    const project = await createDemoJiraProject(requestedName, accountId);
-    if (!project.ok) {
-      return { state: "error", message: project.message, canFallback: true };
+    // Setup takes several calls. Continue an earlier run if its project
+    // still exists, so a retry never creates a second demo project.
+    let progress = await kvs.get(PROGRESS_KEY);
+    if (progress) {
+      const check = await api
+        .asUser()
+        .requestJira(route`/rest/api/3/project/${progress.projectKey}`, {
+          headers: { Accept: "application/json" },
+        });
+      if (check.status === 404) progress = null;
     }
 
+    if (!progress) {
+      const project = await createDemoJiraProject(requestedName, accountId);
+      if (!project.ok) {
+        return { state: "error", message: project.message, canFallback: true };
+      }
+      await kvs.set(PROGRESS_KEY, {
+        projectKey: project.projectKey,
+        name: requestedName,
+      });
+      return { state: "progress", step: "Project created. Adding docs..." };
+    }
+    requestedName = progress.name;
+
     // Best-effort: never blocks the rest of setup if it fails.
-    const confluenceUrls = await setUpDemoConfluence(requestedName);
+    if (!progress.confluenceUrls) {
+      progress.confluenceUrls = await setUpDemoConfluence(requestedName);
+      await kvs.set(PROGRESS_KEY, progress);
+      return { state: "progress", step: "Creating sample issues..." };
+    }
+    const { confluenceUrls } = progress;
 
     const seed = createSeedDemoData(
       { requestJira: requestJiraAsUser, route },
       { confluenceUrls, prUrls: prUrls || {} },
     );
-    const result = await seed({ projectKeyOverride: project.projectKey });
+    progress.seed ||= {};
+    const result = await seed({
+      projectKeyOverride: progress.projectKey,
+      resume: progress.seed,
+      shouldPause: () => Date.now() - startedAt > TIME_BUDGET_MS,
+    });
+    await kvs.set(PROGRESS_KEY, progress);
+    if (result.status === "partial") {
+      const total = DEMO_ISSUES.length;
+      const made = result.issues.length;
+      return {
+        state: "progress",
+        step:
+          made < total
+            ? `Creating sample issues ${made}/${total}...`
+            : "Linking and resolving issues...",
+      };
+    }
     if (result.status !== "created" && result.status !== "exists") {
       return {
         state: "error",
-        message: `Created project ${project.projectKey}, but ${result.message || "the sample issues could not be created"}.`,
+        message: `Created project ${progress.projectKey}, but ${result.message || "the sample issues could not be created"}. Click again to continue.`,
         canFallback: true,
       };
     }
 
     await kvs.set(WELCOME_DONE_KEY, true);
+    await kvs.delete(PROGRESS_KEY);
 
     return {
       state: "ok",
-      projectKey: project.projectKey,
+      projectKey: progress.projectKey,
       projectName: requestedName,
       created: result.issues.length,
       notes: result.notes || [],

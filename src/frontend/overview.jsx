@@ -357,12 +357,17 @@ function WelcomeScreen({ onDone }) {
   const [name, setName] = useState(DEFAULT_PROJECT_NAME);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
+  const [step, setStep] = useState("Creating your demo project...");
 
   const create = async () => {
     setBusy(true);
     setError(null);
     try {
-      const res = await invoke("createDemoWorkspace", { name });
+      let res = await invoke("createDemoWorkspace", { name });
+      while (res.state === "progress") {
+        setStep(res.step);
+        res = await invoke("createDemoWorkspace", { name });
+      }
       if (res.state === "ok") {
         onDone(res);
       } else {
@@ -405,7 +410,7 @@ function WelcomeScreen({ onDone }) {
         )}
         <Inline>
           <Button appearance="primary" isDisabled={busy} onClick={create}>
-            {busy ? "Creating your demo project..." : "Create demo project"}
+            {busy ? step : "Create demo project"}
           </Button>
         </Inline>
       </Stack>
@@ -479,7 +484,11 @@ const App = () => {
   const handleSeed = useCallback(async () => {
     setSeeding(true);
     try {
-      setSeedResult(await invoke("seedDemoData", {}));
+      let res = await invoke("seedDemoData", {});
+      while (res.status === "partial") {
+        res = await invoke("seedDemoData", { resume: res.resume });
+      }
+      setSeedResult(res);
     } catch (err) {
       console.error("seedDemoData invoke failed:", err);
       setSeedResult({

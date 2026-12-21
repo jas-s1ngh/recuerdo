@@ -300,8 +300,24 @@ export function createSeedDemoData({ requestJira, route }, opts = {}) {
   return async function seedDemoData(target) {
     const input =
       typeof target === "string" ? { issueKey: target } : target || {};
-    const created = [];
-    const notes = [];
+    // Forge stops a resolver after 25 seconds, so a caller can pause the run
+    // and continue it later. `state` records what is already finished.
+    const state = input.resume || {};
+    const created = (state.created ||= []);
+    const notes = (state.notes ||= []);
+    const keys = (state.keys ||= {});
+    const commented = (state.commented ||= {});
+    const linked = (state.linked ||= {});
+    const moved = (state.moved ||= {});
+    let worked = false; // every call must make some progress before pausing
+    const pauseNow = () => worked && Boolean(input.shouldPause?.());
+    const partial = () => ({
+      status: "partial",
+      projectKey: state.projectKey,
+      issues: created,
+      notes,
+      resume: state,
+    });
 
     let projectKey = null;
     if (input.projectKeyOverride) {
@@ -342,6 +358,8 @@ export function createSeedDemoData({ requestJira, route }, opts = {}) {
       issues: created,
     };
 
+    state.projectKey = projectKey;
+
     // 1. Don't create duplicates: reuse existing sample issues.
     const jql = `project = "${projectKey}" AND labels = "${DEMO_LABEL}" ORDER BY created ASC`;
     const existingRes = await send(
@@ -350,7 +368,7 @@ export function createSeedDemoData({ requestJira, route }, opts = {}) {
     );
     if (existingRes.status === 401 || existingRes.status === 403)
       return forbidden;
-    if (existingRes.ok) {
+    if (existingRes.ok && Object.keys(keys).length === 0) {
       const existing = ((await existingRes.json()).issues || []).map((i) => ({
         key: i.key,
         summary: i.fields?.summary || "",
@@ -399,7 +417,6 @@ export function createSeedDemoData({ requestJira, route }, opts = {}) {
 
     // 3. Create issues in two passes: first everything that ISN'T a subtask
     // (so parents exist before their subtasks reference them), then subtasks.
-    const keys = {};
     const firstPass = DEMO_ISSUES.filter(
       (item) => !item.parent || !subtaskType,
     );
@@ -430,22 +447,28 @@ export function createSeedDemoData({ requestJira, route }, opts = {}) {
         fields.parent = { key: keys[item.parent] };
       }
 
-      const res = await send("POST", route`/rest/api/3/issue`, { fields });
-      if (res.status === 401 || res.status === 403) return { forbidden: true };
-      if (!res.ok) {
-        return {
-          error:
-            res.status === 400
-              ? "Jira rejected a sample issue (this project may require extra fields)."
-              : "Jira couldn't create a sample issue just now.",
-        };
+      if (!keys[item.ref]) {
+        const res = await send("POST", route`/rest/api/3/issue`, { fields });
+        if (res.status === 401 || res.status === 403) return { forbidden: true };
+        if (!res.ok) {
+          return {
+            error:
+              res.status === 400
+                ? "Jira rejected a sample issue (this project may require extra fields)."
+                : "Jira couldn't create a sample issue just now.",
+          };
+        }
+        const { key } = await res.json();
+        keys[item.ref] = key;
+        const entry = { key, summary: item.summary, resolved: false };
+        created.push(entry);
+        worked = true;
       }
-      const { key } = await res.json();
-      keys[item.ref] = key;
-      const entry = { key, summary: item.summary, resolved: false };
-      created.push(entry);
+      const key = keys[item.ref];
+      const entry = created.find((c) => c.key === key);
 
-      for (const comment of item.comments) {
+      for (let n = commented[item.ref] || 0; n < item.comments.length; n++) {
+        const comment = item.comments[n];
         const commentText = withLinks(comment, {
           prUrl: item.usePrSlot ? prUrls[item.usePrSlot] : undefined,
           placeholder,
@@ -458,18 +481,28 @@ export function createSeedDemoData({ requestJira, route }, opts = {}) {
         if (!cRes.ok) {
           return { error: `Created ${key} but couldn't add its comments.` };
         }
+        commented[item.ref] = n + 1;
+        worked = true;
       }
 
       return { entry };
     }
 
     for (const item of firstPass) {
+      const finished =
+        keys[item.ref] && (commented[item.ref] || 0) >= item.comments.length;
+      if (finished) continue;
+      if (pauseNow()) return partial();
       const result = await createOne(item, { asSubtask: false });
       if (result.forbidden) return forbidden;
       if (result.error)
         return { status: "error", message: result.error, issues: created };
     }
     for (const item of secondPass) {
+      const finished =
+        keys[item.ref] && (commented[item.ref] || 0) >= item.comments.length;
+      if (finished) continue;
+      if (pauseNow()) return partial();
       const result = await createOne(item, { asSubtask: true });
       if (result.forbidden) return forbidden;
       if (result.error)
@@ -478,6 +511,10 @@ export function createSeedDemoData({ requestJira, route }, opts = {}) {
 
     // 4. Links: "relates to" and "blocks"/"is blocked by".
     for (const item of DEMO_ISSUES) {
+      if (linked[item.ref]) continue;
+      if (pauseNow()) return partial();
+      linked[item.ref] = true;
+      worked = true;
       if (item.relatesTo && keys[item.ref] && keys[item.relatesTo]) {
         if (relatesType) {
           const lRes = await send("POST", route`/rest/api/3/issueLink`, {
@@ -517,7 +554,10 @@ export function createSeedDemoData({ requestJira, route }, opts = {}) {
     // to read, not just one.
     for (const item of DEMO_ISSUES) {
       const key = keys[item.ref];
-      if (!key || !item.done) continue;
+      if (!key || !item.done || moved[item.ref]) continue;
+      if (pauseNow()) return partial();
+      moved[item.ref] = true;
+      worked = true;
       const entry = created.find((c) => c.key === key);
       try {
         const passedThrough = [];
