@@ -19,6 +19,8 @@ import {
   prCacheKey,
 } from "../lib/bitbucketPRs.js";
 import { createSeedDemoData } from "../lib/demoData.js";
+import { STARS_PROPERTY, normalizeStars, toggleStar } from "../lib/stars.js";
+import { getWelcomeState, createDemoWorkspace } from "./admin-actions.js";
 import {
   ALL_SOURCES,
   scopeIds,
@@ -1489,18 +1491,20 @@ function extractTextFromADF(adf) {
 // ---------------------------------------------------------------------------
 // One-click sample data (so a brand-new site has something to explain).
 // Runs as the person who clicked: Jira decides whether they may create issues.
+// Shared by the manual "Load sample data" path below AND the welcome flow in
+// admin-actions.js, which builds its own seed() with different Confluence/PR
+// links but the same underlying asUser() requests.
 // ---------------------------------------------------------------------------
-const seedDemo = createSeedDemoData({
-  requestJira: (path, init = {}) =>
-    api.asUser().requestJira(path, {
-      ...init,
-      headers: {
-        Accept: "application/json",
-        "Content-Type": "application/json",
-      },
-    }),
-  route,
-});
+const requestJiraAsUser = (path, init = {}) =>
+  api.asUser().requestJira(path, {
+    ...init,
+    headers: {
+      Accept: "application/json",
+      "Content-Type": "application/json",
+    },
+  });
+
+const seedDemo = createSeedDemoData({ requestJira: requestJiraAsUser, route });
 
 resolver.define("seedDemoData", async (req) => {
   try {
@@ -1516,6 +1520,91 @@ resolver.define("seedDemoData", async (req) => {
 });
 
 // ---------------------------------------------------------------------------
+// Welcome / first-run flow. Delegates to admin-actions.js, the ONE place in
+// Recuerdo allowed to call asApp() for project/Confluence creation. Kept out
+// of this file and out of rovo.js/rovoAgent.js so their "never acts as the
+// app" guarantees stay intact.
+//
+// PR_URLS: Bitbucket PRs Recuerdo can only read (never create) via its
+// public API, so the two PRs referenced by the sample data are created by
+// hand ahead of time and their URLs filled in here. Until both are filled
+// in, those two issues' text simply won't mention a PR (see demoData.js's
+// withLinks, which drops the sentence rather than leave a placeholder).
+// ---------------------------------------------------------------------------
+const PR_URLS = {
+  checkoutFix:
+    "https://bitbucket.org/recuerdo-dev/payment-sepayment-service-apirvice/pull-requests/1",
+  loginFix:
+    "https://bitbucket.org/recuerdo-dev/payment-sepayment-service-apirvice/pull-requests/2",
+};
+
+resolver.define("getWelcomeState", getWelcomeState);
+
+resolver.define("createDemoWorkspace", (req) =>
+  createDemoWorkspace(req.payload, {
+    requestJiraAsUser,
+    prUrls: PR_URLS,
+  }),
+);
+
+// ---------------------------------------------------------------------------
+// Stars: the projects and issues a person has starred on the overview page.
+// They are saved on the person's OWN Jira user profile (a Jira "user
+// property"), written and read as that person, never in Recuerdo's storage, so
+// Recuerdo does not keep account IDs. A star failing to save never breaks the
+// page; the caller just reports that it could not be saved.
+// ---------------------------------------------------------------------------
+async function readStars(accountId) {
+  const res = await api
+    .asUser()
+    .requestJira(
+      route`/rest/api/3/user/properties/${STARS_PROPERTY}?accountId=${accountId}`,
+      { headers: { Accept: "application/json" } },
+    );
+  if (res.status === 404) return normalizeStars(null); // nothing starred yet
+  if (!res.ok) throw new Error(`Reading stars returned ${res.status}`);
+  return normalizeStars((await res.json()).value);
+}
+
+resolver.define("getStars", async (req) => {
+  try {
+    return {
+      state: "ok",
+      stars: await readStars(req.context.accountId),
+    };
+  } catch (err) {
+    console.error("getStars failed:", err.message);
+    return { state: "error", stars: normalizeStars(null) };
+  }
+});
+
+resolver.define("toggleStar", async (req) => {
+  try {
+    const { accountId } = req.context;
+    const { type, key } = req.payload || {};
+    const stars = toggleStar(await readStars(accountId), type, key);
+    const res = await api
+      .asUser()
+      .requestJira(
+        route`/rest/api/3/user/properties/${STARS_PROPERTY}?accountId=${accountId}`,
+        {
+          method: "PUT",
+          headers: {
+            Accept: "application/json",
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(stars),
+        },
+      );
+    if (!res.ok) throw new Error(`Saving stars returned ${res.status}`);
+    return { state: "ok", stars };
+  } catch (err) {
+    console.error("toggleStar failed:", err.message);
+    return { state: "error", stars: normalizeStars(null) };
+  }
+});
+
+// ---------------------------------------------------------------------------
 // Overview page: what is open, what is resolved, what has gone quiet.
 // Issues are fetched as the viewing user, so they only see what Jira allows.
 // ---------------------------------------------------------------------------
@@ -1524,7 +1613,7 @@ resolver.define("getOverview", async () => {
     const res = await api
       .asUser()
       .requestJira(
-        route`/rest/api/3/search/jql?jql=${OVERVIEW_JQL}&maxResults=${OVERVIEW_POOL}&fields=summary,status,resolution,project,updated,issuelinks,parent,subtasks`,
+        route`/rest/api/3/search/jql?jql=${OVERVIEW_JQL}&maxResults=${OVERVIEW_POOL}&fields=summary,status,resolution,project,updated,issuelinks,parent,subtasks,labels`,
         { headers: { Accept: "application/json" } },
       );
     if (!res.ok) {

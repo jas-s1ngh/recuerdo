@@ -555,8 +555,8 @@ const App = () => {
                 No description, comments, or activity available to summarize.
               </Text>
               <Text size="small" color="color.text.subtle">
-                New to Recuerdo? Create four labelled sample issues in this
-                project and see it work.
+                New to Recuerdo? Create labelled sample issues in this project
+                and see it work.
               </Text>
               <Inline>
                 <Button onClick={handleSeedDemo} isDisabled={seeding}>

@@ -1056,145 +1056,164 @@ async function runAllTests() {
   });
 
   // --- Suite 10: Scheduled health check (runs the exact code from the CFN template) ---
-  console.log("\nSuite 10: Health Check Lambda");
-  const { readFileSync } = await import("node:fs");
-  const templateText = readFileSync(
-    new URL("../infra/health-check/template.yaml", import.meta.url),
-    "utf8",
+  // infra/ is deliberately gitignored (it names real account-specific AWS
+  // resources), so this file genuinely does not exist on a fresh clone —
+  // only on a machine that still has the real infra checked out locally.
+  // Skip this whole suite with a clear message rather than crash the run
+  // and hide every test after it; it still runs in full wherever the file
+  // is present.
+  const { readFileSync, existsSync } = await import("node:fs");
+  const healthCheckTemplateUrl = new URL(
+    "../infra/health-check/template.yaml",
+    import.meta.url,
   );
-  const zipMatch = templateText.match(
-    /ZipFile: \|\r?\n((?: {10}.*\r?\n|\r?\n)+)/,
-  );
-  assert.ok(zipMatch, "ZipFile block found in template");
-  const hcCode = zipMatch[1]
-    .split(/\r?\n/)
-    .map((l) => l.slice(10))
-    .join("\n");
-  assert.ok(
-    hcCode.length < 4096,
-    "inline code fits CloudFormation's 4096-char limit",
-  );
-
-  async function runHealthCheck(fetchImpl) {
-    const published = [];
-    const fakeRequire = () => ({
-      SNSClient: class {
-        async send(cmd) {
-          published.push(cmd.input);
-        }
-      },
-      PublishCommand: class {
-        constructor(input) {
-          this.input = input;
-        }
-      },
-    });
-    const fakeProcess = {
-      env: {
-        PROXY_URL: "https://proxy.test/",
-        SHARED_SECRET: "s3",
-        PRIMARY_MODEL: "deepseek.v3.2",
-        TOPIC_ARN: "arn:topic",
-      },
-    };
-    const exportsObj = {};
-    new Function("require", "process", "fetch", "exports", hcCode)(
-      fakeRequire,
-      fakeProcess,
-      fetchImpl,
-      exportsObj,
+  if (!existsSync(healthCheckTemplateUrl)) {
+    console.log(
+      "\nSuite 10: Health Check Lambda — SKIPPED (infra/ is gitignored and not present in this checkout)",
     );
-    const result = await exportsObj.handler();
-    return { result, published };
-  }
-  const respond = (status, body) => async () => ({
-    status,
-    text: async () => (typeof body === "string" ? body : JSON.stringify(body)),
-  });
-
-  await testAsync("healthy on primary model sends nothing", async () => {
-    const { result, published } = await runHealthCheck(
-      respond(200, { ok: true, model: "deepseek.v3.2" }),
+  } else {
+    console.log("\nSuite 10: Health Check Lambda");
+    const templateText = readFileSync(healthCheckTemplateUrl, "utf8");
+    const zipMatch = templateText.match(
+      /ZipFile: \|\r?\n((?: {10}.*\r?\n|\r?\n)+)/,
     );
-    assert.equal(result.ok, true);
-    assert.equal(published.length, 0);
-  });
-
-  await testAsync("served by a fallback model sends a WARNING", async () => {
-    const { result, published } = await runHealthCheck(
-      respond(200, { ok: true, model: "deepseek.v3.1" }),
-    );
-    assert.equal(result.ok, false);
-    assert.equal(result.degraded, true);
-    assert.equal(published.length, 1);
-    assert.ok(published[0].Subject.includes("WARNING"));
-    assert.ok(published[0].Subject.includes("deepseek.v3.1"));
-    assert.ok(published[0].Message.includes("IST"));
-  });
-
-  await testAsync(
-    "502 from the proxy sends an ALERT listing per-model failures",
-    async () => {
-      const { published } = await runHealthCheck(
-        respond(502, {
-          error: "AI call failed",
-          details: [
-            "deepseek.v3.2: HTTP 404: model not found",
-            "qwen.qwen3-235b-a22b-2507: timed out",
-          ],
-        }),
-      );
-      assert.equal(published.length, 1);
-      assert.ok(published[0].Subject.includes("DOWN"));
-      assert.ok(published[0].Message.includes("deepseek.v3.2: HTTP 404"));
-      assert.ok(
-        published[0].Message.includes("qwen.qwen3-235b-a22b-2507: timed out"),
-      );
-    },
-  );
-
-  await testAsync("401 explains the shared-secret mismatch", async () => {
-    const { published } = await runHealthCheck(
-      respond(401, { error: "Unauthorized" }),
-    );
-    assert.ok(published[0].Message.includes("shared secret mismatch"));
-  });
-
-  await testAsync(
-    "network error and non-JSON error pages both alert",
-    async () => {
-      let r = await runHealthCheck(async () => {
-        throw new Error("getaddrinfo ENOTFOUND");
-      });
-      assert.equal(r.published.length, 1);
-      assert.ok(r.published[0].Message.includes("ENOTFOUND"));
-      r = await runHealthCheck(
-        respond(503, "<html>Service Unavailable</html>"),
-      );
-      assert.equal(r.published.length, 1);
-      assert.ok(r.published[0].Message.includes("Service Unavailable"));
-    },
-  );
-
-  await testAsync("a 200 without ok:true is treated as a failure", async () => {
-    const { published } = await runHealthCheck(
-      respond(200, { reply: "something else" }),
-    );
-    assert.equal(published.length, 1);
-    assert.ok(published[0].Subject.includes("DOWN"));
-  });
-
-  await testAsync("schedules are 07:00 and 19:00 in Asia/Kolkata", () => {
-    assert.ok(templateText.includes('ScheduleExpression: "cron(0 7 * * ? *)"'));
+    assert.ok(zipMatch, "ZipFile block found in template");
+    const hcCode = zipMatch[1]
+      .split(/\r?\n/)
+      .map((l) => l.slice(10))
+      .join("\n");
     assert.ok(
-      templateText.includes('ScheduleExpression: "cron(0 19 * * ? *)"'),
+      hcCode.length < 4096,
+      "inline code fits CloudFormation's 4096-char limit",
     );
-    assert.equal(
-      (templateText.match(/ScheduleExpressionTimezone: Asia\/Kolkata/g) || [])
-        .length,
-      2,
+
+    async function runHealthCheck(fetchImpl) {
+      const published = [];
+      const fakeRequire = () => ({
+        SNSClient: class {
+          async send(cmd) {
+            published.push(cmd.input);
+          }
+        },
+        PublishCommand: class {
+          constructor(input) {
+            this.input = input;
+          }
+        },
+      });
+      const fakeProcess = {
+        env: {
+          PROXY_URL: "https://proxy.test/",
+          SHARED_SECRET: "s3",
+          PRIMARY_MODEL: "deepseek.v3.2",
+          TOPIC_ARN: "arn:topic",
+        },
+      };
+      const exportsObj = {};
+      new Function("require", "process", "fetch", "exports", hcCode)(
+        fakeRequire,
+        fakeProcess,
+        fetchImpl,
+        exportsObj,
+      );
+      const result = await exportsObj.handler();
+      return { result, published };
+    }
+    const respond = (status, body) => async () => ({
+      status,
+      text: async () =>
+        typeof body === "string" ? body : JSON.stringify(body),
+    });
+
+    await testAsync("healthy on primary model sends nothing", async () => {
+      const { result, published } = await runHealthCheck(
+        respond(200, { ok: true, model: "deepseek.v3.2" }),
+      );
+      assert.equal(result.ok, true);
+      assert.equal(published.length, 0);
+    });
+
+    await testAsync("served by a fallback model sends a WARNING", async () => {
+      const { result, published } = await runHealthCheck(
+        respond(200, { ok: true, model: "deepseek.v3.1" }),
+      );
+      assert.equal(result.ok, false);
+      assert.equal(result.degraded, true);
+      assert.equal(published.length, 1);
+      assert.ok(published[0].Subject.includes("WARNING"));
+      assert.ok(published[0].Subject.includes("deepseek.v3.1"));
+      assert.ok(published[0].Message.includes("IST"));
+    });
+
+    await testAsync(
+      "502 from the proxy sends an ALERT listing per-model failures",
+      async () => {
+        const { published } = await runHealthCheck(
+          respond(502, {
+            error: "AI call failed",
+            details: [
+              "deepseek.v3.2: HTTP 404: model not found",
+              "qwen.qwen3-235b-a22b-2507: timed out",
+            ],
+          }),
+        );
+        assert.equal(published.length, 1);
+        assert.ok(published[0].Subject.includes("DOWN"));
+        assert.ok(published[0].Message.includes("deepseek.v3.2: HTTP 404"));
+        assert.ok(
+          published[0].Message.includes("qwen.qwen3-235b-a22b-2507: timed out"),
+        );
+      },
     );
-  });
+
+    await testAsync("401 explains the shared-secret mismatch", async () => {
+      const { published } = await runHealthCheck(
+        respond(401, { error: "Unauthorized" }),
+      );
+      assert.ok(published[0].Message.includes("shared secret mismatch"));
+    });
+
+    await testAsync(
+      "network error and non-JSON error pages both alert",
+      async () => {
+        let r = await runHealthCheck(async () => {
+          throw new Error("getaddrinfo ENOTFOUND");
+        });
+        assert.equal(r.published.length, 1);
+        assert.ok(r.published[0].Message.includes("ENOTFOUND"));
+        r = await runHealthCheck(
+          respond(503, "<html>Service Unavailable</html>"),
+        );
+        assert.equal(r.published.length, 1);
+        assert.ok(r.published[0].Message.includes("Service Unavailable"));
+      },
+    );
+
+    await testAsync(
+      "a 200 without ok:true is treated as a failure",
+      async () => {
+        const { published } = await runHealthCheck(
+          respond(200, { reply: "something else" }),
+        );
+        assert.equal(published.length, 1);
+        assert.ok(published[0].Subject.includes("DOWN"));
+      },
+    );
+
+    await testAsync("schedules are 07:00 and 19:00 in Asia/Kolkata", () => {
+      assert.ok(
+        templateText.includes('ScheduleExpression: "cron(0 7 * * ? *)"'),
+      );
+      assert.ok(
+        templateText.includes('ScheduleExpression: "cron(0 19 * * ? *)"'),
+      );
+      assert.equal(
+        (templateText.match(/ScheduleExpressionTimezone: Asia\/Kolkata/g) || [])
+          .length,
+        2,
+      );
+    });
+  } // end Suite 10 (infra/ present) guard
 
   // --- Suite 11: Rovo agent (real module; Jira is a fake, asUser-only) ---
   console.log("\nSuite 11: Rovo Agent");
@@ -2228,49 +2247,147 @@ async function runAllTests() {
   }
 
   await testAsync(
-    "creates four labelled sample issues in the SAME project, with comments, one link, three resolved",
+    "creates ten labelled sample issues in the SAME project, in two passes (subtasks last)",
     async () => {
       const { seed, log } = makeSeed();
       const r = await seed("RJD-2");
       assert.equal(r.status, "created");
+      // The default mock's project has a "Sub-task" issue type, so the three
+      // issues with a `parent` are created in a second pass, after
+      // everything else (so their parent key already exists).
+      const expectedOrder = [
+        "epic",
+        "pool",
+        "login",
+        "search",
+        "loadtest",
+        "docs",
+        "support",
+        "checkout",
+        "investigate",
+        "hardening",
+      ];
       assert.deepEqual(
         r.issues.map((i) => i.summary),
-        dd.DEMO_ISSUES.map((i) => i.summary),
-      );
-      assert.deepEqual(
-        r.issues.map((i) => i.resolved),
-        [true, true, true, false],
+        expectedOrder.map(
+          (ref) => dd.DEMO_ISSUES.find((d) => d.ref === ref).summary,
+        ),
       );
       const creates = log.filter(
         (l) => l.method === "POST" && l.path === "/rest/api/3/issue",
       );
-      assert.equal(creates.length, 4);
+      assert.equal(creates.length, 10);
       assert.ok(
-        creates.every(
-          (c) =>
-            c.body.fields.project.key === "RJD" &&
-            c.body.fields.issuetype.name === "Task" &&
-            c.body.fields.labels[0] === "recuerdo-demo",
-        ),
+        creates
+          .slice(0, 7)
+          .every(
+            (c) =>
+              c.body.fields.project.key === "RJD" &&
+              c.body.fields.issuetype.name === "Task" &&
+              c.body.fields.labels[0] === "recuerdo-demo",
+          ),
+        "the first pass (non-subtasks) uses the ordinary issue type",
+      );
+      assert.ok(
+        creates
+          .slice(7)
+          .every((c) => c.body.fields.issuetype.name === "Sub-task"),
+        "the second pass (subtasks) uses the subtask issue type",
+      );
+      assert.ok(
+        creates.slice(7).every((c) => c.body.fields.parent?.key),
+        "every subtask is created with a parent key",
+      );
+
+      const totalComments = dd.DEMO_ISSUES.reduce(
+        (sum, item) => sum + item.comments.length,
+        0,
       );
       assert.equal(
         log.filter((l) => l.path.endsWith("/comment")).length,
-        2 + 3 + 3 + 2,
+        totalComments,
       );
+
       const links = log.filter((l) => l.path === "/rest/api/3/issueLink");
-      assert.equal(links.length, 1);
-      assert.equal(links[0].body.type.name, "Relates");
-      assert.deepEqual(
-        [links[0].body.inwardIssue.key, links[0].body.outwardIssue.key],
-        ["RJD-102", "RJD-101"],
+      // checkout->pool (relates), support->checkout (relates),
+      // investigate->pool (blocks, since the default mock has a "Blocks" type)
+      assert.equal(links.length, 3);
+      assert.equal(
+        links.filter((l) => l.body.type.name === "Relates").length,
+        2,
       );
+      assert.equal(
+        links.filter((l) => l.body.type.name === "Blocks").length,
+        1,
+      );
+
+      // With this mock, every GET /transitions call offers both "In
+      // Progress" and "Done" at once, so pickDoneTransition always wins
+      // immediately: one POST .../transitions per resolved issue. The
+      // multi-step-changelog behaviour itself (walking through an
+      // intermediate status first) is covered by its own test below, with a
+      // mock that only offers one status at a time.
+      const doneRefs = dd.DEMO_ISSUES.filter((i) => i.done).map((i) => i.ref);
       assert.equal(
         log.filter(
           (l) => l.method === "POST" && l.path.endsWith("/transitions"),
         ).length,
-        3,
+        doneRefs.length,
+      );
+      assert.deepEqual(
+        r.issues.filter((i) => doneRefs.length).map((i) => i.resolved),
+        expectedOrder.map(
+          (ref) => dd.DEMO_ISSUES.find((d) => d.ref === ref).done,
+        ),
       );
       assert.deepEqual(r.notes, []);
+    },
+  );
+
+  await testAsync(
+    "walks through a real intermediate status before Done when the workflow requires it",
+    async () => {
+      // A workflow where "Done" is only reachable AFTER "In Progress", not
+      // directly from "To Do" — this is what pickForwardTransition exists
+      // for, and what a real multi-step status changelog looks like.
+      let seenTransitionGets = 0;
+      const { seed, log } = makeSeed((method, path) => {
+        if (method === "GET" && path.endsWith("/transitions")) {
+          seenTransitionGets++;
+          return seenTransitionGets === 1
+            ? {
+                status: 200,
+                body: {
+                  transitions: [{ id: "11", to: { name: "In Progress" } }],
+                },
+              }
+            : {
+                status: 200,
+                body: {
+                  transitions: [
+                    {
+                      id: "21",
+                      to: { name: "Done", statusCategory: { key: "done" } },
+                    },
+                  ],
+                },
+              };
+        }
+        return null;
+      });
+      const r = await seed("RJD-2");
+      assert.equal(r.status, "created");
+      // The very first resolved issue (epic, ref "epic") should have gone
+      // through two real transitions: In Progress, then Done.
+      const firstResolvedKey = r.issues[0].key;
+      const transitionPosts = log.filter(
+        (l) =>
+          l.method === "POST" &&
+          l.path === `/rest/api/3/issue/${firstResolvedKey}/transitions`,
+      );
+      assert.equal(transitionPosts.length, 2);
+      assert.equal(transitionPosts[0].body.transition.id, "11");
+      assert.equal(transitionPosts[1].body.transition.id, "21");
     },
   );
 
@@ -2342,7 +2459,7 @@ async function runAllTests() {
       const creates = t.log.filter(
         (l) => l.method === "POST" && l.path === "/rest/api/3/issue",
       );
-      assert.equal(creates.length, 4);
+      assert.equal(creates.length, dd.DEMO_ISSUES.length);
       assert.ok(creates.every((c) => c.body.fields.project.key === "WEB"));
       assert.equal(
         (await makeSeed().seed()).status,
@@ -2528,12 +2645,15 @@ async function runAllTests() {
       new Map(),
       NOW,
     );
+    // All four issues belong to project A, so there is exactly one section.
+    assert.equal(o.projects.length, 1);
+    const a = o.projects[0];
     assert.deepEqual(
-      o.open.map((r) => r.key),
+      a.open.map((r) => r.key),
       ["A-2", "A-1"],
     );
     assert.deepEqual(
-      o.resolved.map((r) => r.key),
+      a.resolved.map((r) => r.key),
       ["A-3", "A-4"],
     );
     assert.deepEqual(o.totals, {
@@ -2542,9 +2662,11 @@ async function runAllTests() {
       stale: 1,
       explained: 0,
     });
-    assert.equal(o.open[0].stale, true);
-    assert.equal(o.open[1].stale, false);
-    assert.equal(o.resolved[0].resolution, "Fixed");
+    // With a single project, its own counts equal the sitewide totals.
+    assert.deepEqual(a.totals, o.totals);
+    assert.equal(a.open[0].stale, true);
+    assert.equal(a.open[1].stale, false);
+    assert.equal(a.resolved[0].resolution, "Fixed");
     assert.equal(o.state, "ok");
   });
 
@@ -2564,10 +2686,12 @@ async function runAllTests() {
       new Map([["A-1", "Token cache TTL mismatch"]]),
       NOW,
     );
-    assert.equal(o.resolved[0].headline, "Token cache TTL mismatch");
-    assert.equal(o.resolved[0].linkCount, 2);
-    assert.equal(o.resolved[0].updated, "2026-12-09");
+    const r = o.projects[0].resolved[0];
+    assert.equal(r.headline, "Token cache TTL mismatch");
+    assert.equal(r.linkCount, 2);
+    assert.equal(r.updated, "2026-12-09");
     assert.equal(o.totals.explained, 1);
+    assert.equal(o.projects[0].totals.explained, 1);
   });
 
   test("caps the lists and says when the scan was capped; tolerates junk and empty input", () => {
@@ -2581,11 +2705,17 @@ async function runAllTests() {
       ),
     );
     const o = ov.buildOverview(many, new Map(), NOW);
-    assert.equal(o.open.length, ov.LIST_LIMIT);
-    assert.equal(o.openTruncated, true);
+    // All 60 issues are in project K. The data keeps every issue (so search
+    // and filters see them all); the displayed list is what gets capped.
+    assert.equal(o.projects.length, 1);
+    assert.equal(o.projects[0].open.length, 30);
+    const [shownK] = ov.applyOverviewView(o.projects);
+    assert.equal(shownK.open.length, ov.LIST_LIMIT);
+    assert.equal(shownK.openTruncated, true);
     assert.equal(o.scanLimitReached, true);
     assert.equal(o.totals.open, 30);
     const empty = ov.buildOverview([], new Map(), NOW);
+    assert.deepEqual(empty.projects, []); // no issues -> no project sections
     assert.deepEqual(empty.totals, {
       open: 0,
       resolved: 0,
@@ -2603,6 +2733,557 @@ async function runAllTests() {
   test("overview query is bounded to recent issues", () => {
     assert.equal(ov.OVERVIEW_JQL, "updated >= -90d ORDER BY updated DESC");
     assert.equal(ov.overviewError("x").state, "error");
+  });
+
+  // A project-aware issue: ovIssue derives the key prefix as the project key,
+  // this also sets the project's display name.
+  const projIssue = (key, name, cat, statusName, daysAgo) =>
+    ovIssue(key, "s", cat, statusName, daysAgo, {
+      project: { key: key.split("-")[0], name },
+    });
+
+  test("groups issues per project: own open/resolved lists, never mixed", () => {
+    const o = ov.buildOverview(
+      [
+        projIssue("RD-1", "Recuerdo Demo", "new", "To Do", 1),
+        projIssue("AD-1", "Afluente Demo", "done", "Done", 2),
+        projIssue("RD-2", "Recuerdo Demo", "done", "Done", 3),
+        projIssue("AD-2", "Afluente Demo", "new", "To Do", 4),
+        projIssue("RD-3", "Recuerdo Demo", "new", "To Do", 20),
+      ],
+      new Map(),
+      NOW,
+    );
+    assert.equal(o.projects.length, 2);
+    const [rd, ad] = o.projects;
+    assert.equal(rd.key, "RD");
+    assert.equal(rd.name, "Recuerdo Demo");
+    assert.equal(ad.key, "AD");
+    assert.equal(ad.name, "Afluente Demo");
+    // Each project only ever lists its own issues, in the existing order.
+    assert.deepEqual(
+      rd.open.map((r) => r.key),
+      ["RD-3", "RD-1"],
+    );
+    assert.deepEqual(
+      rd.resolved.map((r) => r.key),
+      ["RD-2"],
+    );
+    assert.deepEqual(
+      ad.open.map((r) => r.key),
+      ["AD-2"],
+    );
+    assert.deepEqual(
+      ad.resolved.map((r) => r.key),
+      ["AD-1"],
+    );
+    assert.ok(rd.open.concat(rd.resolved).every((r) => r.project === "RD"));
+    assert.ok(ad.open.concat(ad.resolved).every((r) => r.project === "AD"));
+  });
+
+  test("per-project counts add up to the sitewide totals", () => {
+    const o = ov.buildOverview(
+      [
+        projIssue("RD-1", "Recuerdo Demo", "new", "To Do", 30), // stale
+        projIssue("AD-1", "Afluente Demo", "done", "Done", 2),
+        projIssue("RD-2", "Recuerdo Demo", "done", "Done", 3),
+        projIssue("AD-2", "Afluente Demo", "new", "To Do", 4),
+      ],
+      new Map([["RD-2", "explained"]]),
+      NOW,
+    );
+    // The tiles at the top stay sitewide.
+    assert.deepEqual(o.totals, {
+      open: 2,
+      resolved: 2,
+      stale: 1,
+      explained: 1,
+    });
+    const sum = (field) => o.projects.reduce((n, p) => n + p.totals[field], 0);
+    for (const field of ["open", "resolved", "stale", "explained"]) {
+      assert.equal(sum(field), o.totals[field], field);
+    }
+    assert.deepEqual(o.projects[0].totals, {
+      open: 1,
+      resolved: 1,
+      stale: 1,
+      explained: 1,
+    });
+  });
+
+  test("projects are ordered by their most recently updated issue", () => {
+    const o = ov.buildOverview(
+      [
+        projIssue("B-1", "Bravo", "new", "To Do", 1),
+        projIssue("A-1", "Alpha", "new", "To Do", 2),
+        projIssue("B-2", "Bravo", "new", "To Do", 3),
+      ],
+      new Map(),
+      NOW,
+    );
+    assert.deepEqual(
+      o.projects.map((p) => p.key),
+      ["B", "A"],
+    );
+  });
+
+  test("the list limit applies per project, not across the whole site", () => {
+    const issues = [
+      ...Array.from({ length: 20 }, (_, i) =>
+        projIssue(`BIG-${i}`, "Big", "new", "To Do", i),
+      ),
+      ...Array.from({ length: 3 }, (_, i) =>
+        projIssue(`SMALL-${i}`, "Small", "new", "To Do", i),
+      ),
+    ];
+    const o = ov.buildOverview(issues, new Map(), NOW);
+    const [big, small] = ov.applyOverviewView(o.projects);
+    assert.equal(big.open.length, ov.LIST_LIMIT);
+    assert.equal(big.openTruncated, true);
+    assert.equal(big.totals.open, 20); // the count is the real number
+    assert.equal(small.open.length, 3);
+    assert.equal(small.openTruncated, false);
+    assert.equal(o.totals.open, 23);
+  });
+
+  test("a project with only open (or only resolved) issues still gets both lists", () => {
+    const o = ov.buildOverview(
+      [projIssue("ONLY-1", "Only Open", "new", "To Do", 1)],
+      new Map(),
+      NOW,
+    );
+    const [only] = ov.applyOverviewView(o.projects);
+    assert.deepEqual(only.resolved, []);
+    assert.equal(only.resolvedTruncated, false);
+    assert.equal(only.showResolved, true); // unfiltered: both lists are drawn
+    assert.equal(only.open.length, 1);
+  });
+
+  test('a missing project name falls back to the key; a missing project to "Other"', () => {
+    const o = ov.buildOverview(
+      [
+        // ovIssue's default project has a key but no name.
+        ovIssue("NONAME-1", "s", "new", "To Do", 1),
+        { key: "X-1" }, // no fields at all
+      ],
+      new Map(),
+      NOW,
+    );
+    assert.equal(o.projects[0].name, "NONAME");
+    assert.equal(o.projects[1].name, "Other");
+    assert.equal(o.projects[1].key, "");
+  });
+
+  // ---- Stars ----
+  const st = await import("../src/lib/stars.js");
+
+  test("stars: toggling adds then removes; projects and issues are separate lists", () => {
+    let stars = st.emptyStars();
+    stars = st.toggleStar(stars, "project", "RD");
+    stars = st.toggleStar(stars, "issue", "RD-3");
+    assert.deepEqual(stars, { projects: ["RD"], issues: ["RD-3"] });
+    assert.equal(st.isStarred(stars, "project", "RD"), true);
+    assert.equal(st.isStarred(stars, "issue", "RD"), false);
+    assert.equal(st.countStars(stars), 2);
+    stars = st.toggleStar(stars, "issue", "RD-3");
+    assert.deepEqual(stars, { projects: ["RD"], issues: [] });
+    assert.equal(st.countStars(st.emptyStars()), 0);
+  });
+
+  test("stars: the input is never mutated; junk input and invalid keys change nothing", () => {
+    const before = { projects: ["RD"], issues: [] };
+    const frozen = JSON.stringify(before);
+    st.toggleStar(before, "project", "AD");
+    assert.equal(JSON.stringify(before), frozen);
+    const base = st.toggleStar(st.emptyStars(), "project", "RD");
+    for (const [type, key] of [
+      ["nope", "RD"],
+      ["project", "bad key"],
+      ["project", "rd"],
+      ["issue", "RD"],
+      ["issue", "RD-3; drop"],
+      ["project", 5],
+      ["project", undefined],
+    ]) {
+      assert.deepEqual(st.toggleStar(base, type, key), base, `${type} ${key}`);
+    }
+    assert.deepEqual(st.normalizeStars(null), st.emptyStars());
+    assert.deepEqual(st.normalizeStars("x"), st.emptyStars());
+    assert.deepEqual(
+      st.normalizeStars({
+        projects: ["RD", "RD", 7, "bad key", "AD"],
+        issues: "not a list",
+      }),
+      { projects: ["RD", "AD"], issues: [] },
+    );
+  });
+
+  test("stars: each list is capped, dropping the oldest star", () => {
+    let stars = st.emptyStars();
+    for (let i = 1; i <= st.MAX_STARS + 5; i++) {
+      stars = st.toggleStar(stars, "issue", `RD-${i}`);
+    }
+    assert.equal(stars.issues.length, st.MAX_STARS);
+    assert.equal(stars.issues[0], "RD-6");
+    assert.equal(stars.issues.at(-1), `RD-${st.MAX_STARS + 5}`);
+  });
+
+  test("stars are saved on the person's own Jira profile, never in Recuerdo's storage", () => {
+    const code = readFileSync(
+      new URL("../src/resolvers/index.js", import.meta.url),
+      "utf8",
+    ).replace(/\r\n/g, "\n");
+    const starsCode = code.slice(
+      code.indexOf("async function readStars"),
+      code.indexOf('resolver.define("getOverview"'),
+    );
+    assert.ok(starsCode.includes("/rest/api/3/user/properties/"));
+    assert.ok(/api\s*\.asUser\(\)/.test(starsCode));
+    assert.ok(!/asApp/.test(starsCode));
+    assert.ok(!/kvs\./.test(starsCode), "no Forge storage for stars");
+    assert.equal(st.STARS_PROPERTY, "recuerdo-stars");
+  });
+
+  // ---- Demo project goes first ----
+  const { DEMO_LABEL: DEMO } = await import("../src/lib/demoData.js");
+  const demoIssue = (key, name, daysAgo, labels) =>
+    ovIssue(key, "s", "new", "To Do", daysAgo, {
+      project: { key: key.split("-")[0], name },
+      labels,
+    });
+
+  test("the demo project (sample-labelled issues) is listed first, however old", () => {
+    const o = ov.buildOverview(
+      [
+        demoIssue("REAL-1", "Real Work", 1, []),
+        demoIssue("OTHER-1", "Other Work", 2, ["urgent"]),
+        demoIssue("RD-1", "My Custom Demo Name", 20, [DEMO, "x"]),
+      ],
+      new Map(),
+      NOW,
+    );
+    assert.deepEqual(
+      o.projects.map((p) => p.key),
+      ["RD", "REAL", "OTHER"],
+    );
+    assert.equal(o.projects[0].isDemo, true);
+    assert.equal(o.projects[1].isDemo, false);
+    // Only a position: the sitewide totals are not affected.
+    assert.equal(o.totals.open, 3);
+  });
+
+  test("demo ordering: other projects keep recency order; several demo projects keep theirs; missing labels are fine", () => {
+    const o = ov.buildOverview(
+      [
+        demoIssue("A-1", "A", 1, undefined), // labels not returned at all
+        demoIssue("D2-1", "Demo Two", 2, [DEMO]),
+        demoIssue("B-1", "B", 3, []),
+        demoIssue("D1-1", "Demo One", 4, [DEMO]),
+      ],
+      new Map(),
+      NOW,
+    );
+    assert.deepEqual(
+      o.projects.map((p) => p.key),
+      ["D2", "D1", "A", "B"],
+    );
+    // No demo issues anywhere -> exactly the plain recency order.
+    const plain = ov.buildOverview(
+      [demoIssue("A-1", "A", 1, []), demoIssue("B-1", "B", 2, [])],
+      new Map(),
+      NOW,
+    );
+    assert.deepEqual(
+      plain.projects.map((p) => p.key),
+      ["A", "B"],
+    );
+  });
+
+  test("demo project leads the page and the search box's default suggestions; the resolver asks Jira for labels", () => {
+    const o = ov.buildOverview(
+      [
+        demoIssue("P1-1", "P1", 1, []),
+        demoIssue("P2-1", "P2", 2, []),
+        demoIssue("P3-1", "P3", 3, []),
+        demoIssue("P4-1", "P4", 4, []),
+        demoIssue("P5-1", "P5", 5, []),
+        demoIssue("P6-1", "P6", 6, []),
+        demoIssue("RD-1", "Recuerdo Demo", 30, [DEMO]),
+      ],
+      new Map(),
+      NOW,
+    );
+    assert.equal(ov.applyOverviewView(o.projects)[0].key, "RD");
+    assert.equal(ov.searchOverview(o.projects, "")[0].key, "RD");
+    assert.equal(ov.searchOverview(o.projects, "").length, 5);
+    const resolverCode = readFileSync(
+      new URL("../src/resolvers/index.js", import.meta.url),
+      "utf8",
+    );
+    const fields = resolverCode.match(/OVERVIEW_POOL\}&fields=([^`]*)`/);
+    assert.ok(fields && fields[1].split(",").includes("labels"));
+  });
+
+  // ---- Filters (status / explained / project) ----
+  // Two projects: RD has an open, a stale (30 days idle) and a resolved issue;
+  // AD has one open and one resolved issue. RD-2 has a Recuerdo explanation.
+  const filterFixture = () =>
+    ov.buildOverview(
+      [
+        projIssue("RD-1", "Recuerdo Demo", "new", "To Do", 1),
+        projIssue("AD-1", "Afluente Demo", "done", "Done", 2),
+        projIssue("RD-2", "Recuerdo Demo", "done", "Done", 3),
+        projIssue("AD-2", "Afluente Demo", "new", "To Do", 4),
+        projIssue("RD-3", "Recuerdo Demo", "new", "To Do", 30),
+      ],
+      new Map([["RD-2", "Fixed the retry loop"]]),
+      NOW,
+    );
+  const keysOf = (shown) =>
+    shown.flatMap((p) => p.open.concat(p.resolved).map((r) => r.key));
+
+  test("filters: no filters shows everything; status narrows to the right lists", () => {
+    const { projects } = filterFixture();
+    assert.deepEqual(keysOf(ov.applyOverviewView(projects)).sort(), [
+      "AD-1",
+      "AD-2",
+      "RD-1",
+      "RD-2",
+      "RD-3",
+    ]);
+    const open = ov.applyOverviewView(projects, { status: "open" });
+    assert.deepEqual(keysOf(open).sort(), ["AD-2", "RD-1", "RD-3"]);
+    assert.ok(open.every((p) => p.showOpen && !p.showResolved));
+    const done = ov.applyOverviewView(projects, { status: "resolved" });
+    assert.deepEqual(keysOf(done).sort(), ["AD-1", "RD-2"]);
+    assert.ok(done.every((p) => !p.showOpen && p.showResolved));
+  });
+
+  test("filters: 'Needs a look' keeps only stale open issues and drops projects with none", () => {
+    const { projects } = filterFixture();
+    const stale = ov.applyOverviewView(projects, { status: "stale" });
+    assert.deepEqual(keysOf(stale), ["RD-3"]);
+    assert.deepEqual(
+      stale.map((p) => p.key),
+      ["RD"],
+    ); // AD has nothing stale, so no empty AD section
+  });
+
+  test("filters: 'explained by Recuerdo' and project filters combine", () => {
+    const { projects } = filterFixture();
+    assert.deepEqual(
+      keysOf(ov.applyOverviewView(projects, { explainedOnly: true })),
+      ["RD-2"],
+    );
+    assert.deepEqual(
+      keysOf(ov.applyOverviewView(projects, { projectKey: "AD" })).sort(),
+      ["AD-1", "AD-2"],
+    );
+    assert.deepEqual(
+      ov.applyOverviewView(projects, { projectKey: "AD", explainedOnly: true }),
+      [],
+    ); // nothing left -> empty result, the page shows its "clear filters" message
+    assert.deepEqual(
+      keysOf(
+        ov.applyOverviewView(projects, {
+          projectKey: "RD",
+          status: "resolved",
+        }),
+      ),
+      ["RD-2"],
+    );
+  });
+
+  test("filters: truncation is applied after filtering, and the inputs are not mutated", () => {
+    const issues = Array.from({ length: 20 }, (_, i) =>
+      projIssue(`P-${i}`, "P", i < 18 ? "new" : "done", "s", i),
+    );
+    const { projects } = ov.buildOverview(issues, new Map(), NOW);
+    const before = JSON.stringify(projects);
+    const open = ov.applyOverviewView(projects, { status: "open" })[0];
+    assert.equal(open.open.length, ov.LIST_LIMIT);
+    assert.equal(open.openTruncated, true);
+    const done = ov.applyOverviewView(projects, { status: "resolved" })[0];
+    assert.equal(done.resolved.length, 2);
+    assert.equal(done.resolvedTruncated, false);
+    assert.equal(JSON.stringify(projects), before);
+    assert.deepEqual(ov.applyOverviewView(undefined), []);
+  });
+
+  // ---- Search ----
+  // Payments has 3 issues; Platform, Search, Billing, Mobile and Ops have one
+  // each, so there are 6 projects (more than the 5 the box lists by default).
+  const searchFixture = () =>
+    ov.buildOverview(
+      [
+        ovIssue("OPS-1", "Rotate on-call schedule", "new", "To Do", 1, {
+          project: { key: "OPS", name: "Operations" },
+        }),
+        ovIssue("PAY-12", "Checkout timeout on retry", "done", "Done", 2, {
+          project: { key: "PAY", name: "Payment Development" },
+        }),
+        ovIssue("PAY-7", "Refund webhook fails", "new", "To Do", 3, {
+          project: { key: "PAY", name: "Payment Development" },
+        }),
+        ovIssue("MOB-1", "Crash on launch", "new", "To Do", 4, {
+          project: { key: "MOB", name: "Mobile App" },
+        }),
+        ovIssue("BIL-1", "Invoice PDF is blank", "new", "To Do", 5, {
+          project: { key: "BIL", name: "Billing" },
+        }),
+        ovIssue("SRC-1", "Index rebuild is slow", "new", "To Do", 6, {
+          project: { key: "SRC", name: "Search" },
+        }),
+        ovIssue("PLT-1", "Upgrade the runtime", "new", "To Do", 7, {
+          project: { key: "PLT", name: "Platform" },
+        }),
+        ovIssue("PAY-3", "Timeout in settlement job", "new", "To Do", 8, {
+          project: { key: "PAY", name: "Payment Development" },
+        }),
+      ],
+      new Map(),
+      NOW,
+    ).projects;
+
+  test("search: an empty box offers the 5 most recently active projects", () => {
+    const projects = searchFixture();
+    assert.equal(projects.length, 6);
+    for (const q of ["", "   ", undefined]) {
+      const r = ov.searchOverview(projects, q);
+      assert.equal(r.length, ov.MAX_SUGGESTED_PROJECTS);
+      assert.deepEqual(
+        r.map((g) => g.key),
+        ["OPS", "PAY", "MOB", "BIL", "SRC"],
+      );
+      assert.ok(r.every((g) => g.issues.length === 0));
+    }
+    assert.deepEqual(ov.searchOverview([], ""), []);
+  });
+
+  test("search: typing a project name lists that project first (name or key, any case)", () => {
+    const projects = searchFixture();
+    for (const q of ["payment", "PAYMENT dev", "pay"]) {
+      assert.equal(ov.searchOverview(projects, q)[0].key, "PAY", q);
+    }
+    // Matching only the project's name lists the project, not all its issues.
+    assert.deepEqual(ov.searchOverview(projects, "payment dev")[0].issues, []);
+    assert.equal(ov.searchOverview(projects, "mobile")[0].name, "Mobile App");
+  });
+
+  test("search: finds issues by title or key, grouped under their project", () => {
+    const projects = searchFixture();
+    const byTitle = ov.searchOverview(projects, "timeout");
+    assert.deepEqual(
+      byTitle.map((g) => g.key),
+      ["PAY"],
+    );
+    assert.deepEqual(byTitle[0].issues.map((r) => r.key).sort(), [
+      "PAY-12",
+      "PAY-3",
+    ]);
+    assert.equal(byTitle[0].name, "Payment Development"); // the space name travels with it
+    const byKey = ov.searchOverview(projects, "pay-12");
+    assert.equal(byKey[0].issues[0].key, "PAY-12");
+    assert.equal(byKey[0].issues[0].status, "Done");
+  });
+
+  test("search: a project word plus an issue word narrows to that project's issue", () => {
+    const projects = searchFixture();
+    const r = ov.searchOverview(projects, "payment refund");
+    assert.equal(r[0].key, "PAY");
+    assert.deepEqual(
+      r[0].issues.map((i) => i.key),
+      ["PAY-7"],
+    );
+    // Every word has to match somewhere: this one has no match at all.
+    assert.deepEqual(ov.searchOverview(projects, "payment banana"), []);
+  });
+
+  test("search: better matches rank first; accents and case are ignored; results are capped", () => {
+    const projects = ov.buildOverview(
+      [
+        ovIssue("A-1", "Cache timeout", "new", "To Do", 1, {
+          project: { key: "A", name: "Áfluente" },
+        }),
+        ovIssue("B-1", "Timeout", "new", "To Do", 2, {
+          project: { key: "B", name: "Beta" },
+        }),
+        ovIssue("B-2", "Fix the retry timeout", "new", "To Do", 3, {
+          project: { key: "B", name: "Beta" },
+        }),
+      ],
+      new Map(),
+      NOW,
+    ).projects;
+    // An issue titled exactly "Timeout" beats one with it as a later word.
+    const r = ov.searchOverview(projects, "timeout");
+    assert.equal(r[0].key, "B");
+    assert.equal(r[0].issues[0].key, "B-1");
+    assert.equal(ov.searchOverview(projects, "AFLUENTE")[0].key, "A");
+    assert.equal(ov.searchOverview(projects, "afluente")[0].key, "A");
+    // Issues per project are capped.
+    const many = ov.buildOverview(
+      Array.from({ length: 8 }, (_, i) =>
+        ovIssue(`Z-${i}`, "timeout bug", "new", "To Do", i),
+      ),
+      new Map(),
+      NOW,
+    ).projects;
+    assert.equal(
+      ov.searchOverview(many, "timeout")[0].issues.length,
+      ov.MAX_SUGGESTED_ISSUES,
+    );
+  });
+
+  test("starred filter: a starred project shows all its issues; a starred issue shows alone; nothing starred shows nothing", () => {
+    const { projects } = filterFixture();
+    const stars = { projects: ["AD"], issues: ["RD-3"] };
+    const shown = ov.applyOverviewView(projects, { starredOnly: true, stars });
+    assert.deepEqual(keysOf(shown).sort(), ["AD-1", "AD-2", "RD-3"]);
+    assert.deepEqual(shown.map((p) => p.key).sort(), ["AD", "RD"]);
+    assert.deepEqual(
+      ov.applyOverviewView(projects, {
+        starredOnly: true,
+        stars: st.emptyStars(),
+      }),
+      [],
+    );
+    assert.deepEqual(ov.applyOverviewView(projects, { starredOnly: true }), []);
+    // Stars alone (filter off) change nothing.
+    assert.equal(keysOf(ov.applyOverviewView(projects, { stars })).length, 5);
+  });
+
+  test("starred filter combines with the other filters", () => {
+    const { projects } = filterFixture();
+    const stars = { projects: ["RD"], issues: [] };
+    assert.deepEqual(
+      keysOf(
+        ov.applyOverviewView(projects, {
+          starredOnly: true,
+          stars,
+          status: "stale",
+        }),
+      ),
+      ["RD-3"],
+    );
+    assert.deepEqual(
+      keysOf(
+        ov.applyOverviewView(projects, {
+          starredOnly: true,
+          stars,
+          explainedOnly: true,
+        }),
+      ),
+      ["RD-2"],
+    );
+    assert.deepEqual(
+      ov.applyOverviewView(projects, {
+        starredOnly: true,
+        stars,
+        projectKey: "AD",
+      }),
+      [],
+    );
   });
 
   // --- Suite 14: Privacy and agent boundaries (source-level guards) ---
@@ -2849,6 +3530,90 @@ async function runAllTests() {
       "the access check runs as the viewer",
     );
   });
+
+  // --- Suite 15: Welcome flow / admin-actions.js (the one place allowed to act as the app) ---
+  console.log("\nSuite 15: Welcome Flow & Admin Actions");
+  await testAsync(
+    "SECURITY: outside admin-actions.js, asApp() is only ever a read-only fallback for an expired user session",
+    async () => {
+      const dir = new URL("../src/resolvers/", import.meta.url);
+      // index.js's existing safeRequestJira/safeRequestConfluence fall back
+      // to asApp() ONLY as a read when the user's own session needs re-auth
+      // (see the 401/throw handling right above each call) — never for a
+      // write. admin-actions.js is the only file allowed to use asApp() for
+      // creation (a new project, Confluence space or page).
+      const resolverIndexText = readFileSync(new URL("index.js", dir), "utf8");
+      const asAppCalls =
+        strip(resolverIndexText).match(/asApp\(\)\s*\.\w+\([^)]*\)/g) || [];
+      assert.ok(
+        asAppCalls.length > 0,
+        "expected the existing asApp() fallback reads in index.js",
+      );
+      for (const call of asAppCalls) {
+        assert.ok(
+          !/method\s*:/.test(call) && !/body\s*:/.test(call),
+          `asApp() call in index.js is not a plain read: ${call}`,
+        );
+      }
+      const adminText = readFileSync(new URL("admin-actions.js", dir), "utf8");
+      assert.ok(
+        /asApp\s*\(/.test(strip(adminText)),
+        "expected asApp( in admin-actions.js",
+      );
+      // Every asApp() call must target Jira project endpoints or Confluence
+      // space/page endpoints — never an ordinary issue/comment read or
+      // write, which must stay scoped to the person who clicked.
+      const calls =
+        strip(adminText).match(
+          /asApp\(\)\s*\.(requestJira|requestConfluence)\([^)]*\)/gs,
+        ) || [];
+      assert.ok(calls.length > 0, "expected at least one asApp() request call");
+      for (const call of calls) {
+        const isProject = /\/rest\/api\/3\/project/.test(call);
+        const isConfluenceSpace =
+          /\/wiki\/(api\/v2\/spaces|rest\/api\/space)/.test(call);
+        const isConfluencePage = /\/wiki\/api\/v2\/pages/.test(call);
+        assert.ok(
+          isProject || isConfluenceSpace || isConfluencePage,
+          `asApp() call is not scoped to project/space/page creation: ${call.slice(0, 90)}`,
+        );
+      }
+    },
+  );
+
+  await testAsync(
+    "welcome flow: a usable name is used verbatim; a blank one falls back to the default",
+    async () => {
+      const dp = await import("../src/lib/demoProject.js");
+      assert.equal(dp.isUsableProjectName("My Demo"), true);
+      assert.equal(dp.isUsableProjectName(""), false);
+      assert.equal(dp.isUsableProjectName("   "), false);
+      assert.equal(dp.isUsableProjectName("x".repeat(81)), false);
+      const payload = dp.demoProjectPayload({
+        key: "RCDO",
+        accountId: "abc",
+      });
+      assert.equal(payload.name, dp.DEFAULT_PROJECT_NAME);
+      assert.equal(payload.projectTypeKey, "software");
+      assert.ok(payload.projectTemplateKey.includes("kanban"));
+    },
+  );
+
+  await testAsync(
+    "welcome flow: derives a legal Jira project key and Confluence space key from any name",
+    async () => {
+      const dp = await import("../src/lib/demoProject.js");
+      assert.ok(/^[A-Z][A-Z0-9_]*$/.test(dp.deriveProjectKey("Recuerdo Demo")));
+      assert.ok(
+        /^[A-Z][A-Z0-9_]*$/.test(
+          dp.deriveProjectKey("🎉", { fallbackSuffix: "1234" }),
+        ),
+      );
+      assert.equal(dp.pickFreeProjectKey("RCDO", ["OTHER"]), "RCDO");
+      assert.equal(dp.pickFreeProjectKey("RCDO", ["RCDO"]), "RCDO1");
+      assert.ok(/^[A-Z]/.test(dp.deriveSpaceKey("Recuerdo Demo")));
+    },
+  );
 
   console.log(`\n================ TEST SUMMARY ================`);
   console.log(

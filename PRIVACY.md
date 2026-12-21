@@ -37,9 +37,13 @@ Recuerdo stores the following in Forge storage for your Jira site:
 
 Recuerdo does **not** store user names, email addresses or Atlassian account IDs.
 
-## The only thing Recuerdo writes to Jira
+## What Recuerdo writes to Jira and Confluence
 
-The **Load sample data** button creates four clearly labelled sample issues (label `recuerdo-demo`), as the person who clicks it, and only when they click it. Nothing else is written to Jira.
+The only things Recuerdo writes are your **stars** (below), the demo data created by the welcome screen (on first use) and the secondary **Load sample data** action (available afterwards as a fallback): ten clearly labelled sample issues (label `recuerdo-demo`) with comments, status transitions and links between them, in a **dedicated project created for this purpose**, plus — on a best-effort basis, since Confluence may not be available on every site — a Confluence page or two for them to link to. The sample-data action itself runs as the person who clicks it, and only when they click it.
+
+Creating the dedicated project, and the Confluence space and page, is the one exception to "runs as the person who clicks": Jira and Confluence both require site-administrator permission to create a project or a space, which the person clicking the welcome screen may not personally hold. For those two actions only, Recuerdo acts with its own app identity instead. It does not use this identity to read, change or delete anything else; the sample issues created inside that project are still created as the signed-in person, exactly as they always have been.
+
+**Stars.** When you click a star (☆) on a project or an issue in the overview, Recuerdo saves the project or issue keys you starred (for example `RD` or `RD-3`, nothing else) on **your own Jira user profile**, as a Jira user property named `recuerdo-stars`. It is written and read as you, only when you click a star or open the overview, and it is kept by Jira, not in Recuerdo's storage, which is why Recuerdo still stores no account IDs. Un-star an item to remove it from the list.
 
 ## Security
 

@@ -120,16 +120,33 @@ See [`infra/health-check/README.md`](infra/health-check/README.md).
 
 A **Recuerdo** page in the Jira Apps menu shows, for the issues you can see from the last 90 days: how many are **still open**, how many **need a look** (open with no activity for 14+ days), and how many are **resolved**, with links to each issue, how many issues they are linked to, and Recuerdo's own one-line explanation wherever the panel has already explained an issue.
 
-### 10. One-Click Sample Data
+Issues are **grouped per project**, with the demo project the welcome screen created (whatever name you gave it) listed first so the sample incident is the first thing you see: each project is its own clearly labelled section (name, key, and its own open / resolved counts) with its own "Still open" and "Recently resolved" lists, while the three summary tiles at the top stay sitewide totals. Two tools help you find your way around:
 
-On a brand-new site there is nothing to explain. Open **Recuerdo** and click **Load sample data** (or click it in the panel of an empty issue) to create four clearly labelled (`recuerdo-demo`) sample issues in a project you can create issues in: three resolved tickets with comments (two linked to each other, one "401 errors" story for the Rovo agent) and one still-open ticket. It runs **as the person who clicked**, only on that click, and never creates duplicates. This is the only feature that writes to Jira, which is why the app requests the `write:jira-work` scope.
+- **Search.** Click the search box to see your five most recently active projects; type to find a project (by name or key) or an issue (by title or key, not description). Matches are ranked best-first, and each project in the suggestions lists the issues that match under it, so "payment timeout" finds the timeout issues inside the Payment project. Pick a project to show only that project (clear it with **Show all projects**); pick an issue to open it in Jira.
+- **Filters.** Show **All**, **Still open**, **Needs a look** (open, no activity for 14+ days) or **Resolved**, and optionally only the issues **Explained by Recuerdo**, or only what you have **★ Starred**.
+- **Stars.** Click ☆ next to a project or an issue to star it (★). The **★ Starred** filter then lists every issue of a starred project plus any individually starred issues, or says you haven't starred anything yet. Stars are saved on your own Jira user profile, not in Recuerdo's storage (see `PRIVACY.md`). Search and filters only change what is displayed; the 90-day window and the issues fetched are the same, and everything runs as the viewing user, so you only ever see what Jira lets you see.
+
+### 10. A Guided First Run: a Dedicated Demo Project, Seeded With a Real Incident
+
+On a brand-new site there is nothing to explain, so the **first time you open Recuerdo**, a welcome screen offers to set everything up in one click: keep the default project name or type your own, and Recuerdo creates a **dedicated Kanban software project** (never one of your existing projects — those won't have the comment threads, status history, linked Confluence page, or linked issues Recuerdo is built to read) and seeds it with one cohesive story: a payment-service checkout outage, ten issues deep, covering every source Recuerdo reads —
+
+- a parent issue with two subtasks,
+- a "blocks" link alongside the more usual "relates to,"
+- issues that really walk through multiple statuses (not a single jump to Done), so the status changelog has something to show,
+- a real linked Confluence page (an architecture doc and an on-call runbook, created for this install),
+- two real linked Bitbucket pull requests,
+- and a mix of resolved and still-open issues.
+
+You'll only see the welcome screen once per install; after setup, Recuerdo greets you normally. The same sample data is still available afterwards as a secondary, clearly labelled (`recuerdo-demo`) "Load sample data" action — in the overview page's empty state, and in the panel of an empty issue — for a second set of sample issues, or if the welcome setup couldn't complete.
+
+Creating the dedicated project (and, best-effort, the Confluence page) is the only place Recuerdo acts with its own app identity rather than the person's; see **Privacy by Design** below.
 
 ### 11. Privacy by Design & a Narrow Agent
 
 - **No personal identifiers stored.** Recuerdo does not store user names, emails or account IDs. The shared panel chat does not record who asked.
 - **Everything expires.** Cached explanations and pull request details expire after 24 hours, the shared chat after 7 days (Forge deletes them automatically). Only per-issue "which sources are on" toggles persist.
 - **Shared results respect each person's access.** Every stored explanation and chat answer records which linked issues, Confluence pages and pull requests it was built from, and is shown only to someone who can see all of them. Anyone else gets one built from what they can see.
-- **Runs as the user.** Reads use the signed-in person's own permissions. The only write is the sample-data button, on click.
+- **Runs as the user, with one narrow exception.** Reads use the signed-in person's own permissions, and so does every write except one: creating the dedicated demo project (and its Confluence space/page) from the welcome screen needs Jira's and Confluence's own site-administrator permission, which the person clicking it may not personally have, so that one action runs with Recuerdo's own app identity instead. It is confined to a single file (`src/resolvers/admin-actions.js`); a test fails the build if app-level access is ever used anywhere else, including the Rovo agent.
 - **The Rovo agent stays in its lane.** Its instructions limit it to questions about Jira issues. Anything else (general knowledge, harmful or adult topics, confidential information, who built the app, how it works internally) gets a fixed refusal, and it never states made-up facts about itself.
 - Full details: [`PRIVACY.md`](PRIVACY.md).
 
@@ -147,7 +164,7 @@ npm test
 npm run lint
 ```
 
-**Test Coverage (112 Automated Tests):**
+**Test Coverage (133 Automated Tests):**
 
 - ✔ Content fingerprint generation & change detection (edits, additions, status changes, attachments, Confluence docs).
 - ✔ Citation grouping parser (grouping `[1][2]`, handling whitespace, preserving delimiters).
@@ -159,8 +176,9 @@ npm run lint
 - ✔ Linked issues source (parent/links/subtasks, link-direction phrasing, de-duplication, caps, fallbacks).
 - ✔ Bitbucket PR source (URL parsing incl. look-alike hosts, API URLs, merge-message handling, caching rules, KVS-safe keys).
 - ✔ Scheduled health check (runs the exact Lambda code from the CloudFormation template against a mocked proxy and SNS).
-- ✔ Sample data (started from the overview or from an issue; picks a project the user can create issues in; creates labelled issues in the right project, never duplicates, honest about permission errors and partial failures, adapts to the project's issue and link types, never uses the app identity).
-- ✔ Overview page (open / resolved / needs-a-look grouping, ordering, caps and honest truncation).
+- ✔ Sample data (started from the overview, from an issue, or from the welcome flow's freshly created project; creates ten labelled, linked, multi-transitioned issues in two passes so subtasks land after their parent; never duplicates; honest about permission errors and partial failures; adapts to the project's issue, link and subtask types; the manual path never uses the app identity).
+- ✔ Welcome flow & admin actions (derives a legal Jira project key and Confluence space key from any name; a usable name is used verbatim and a blank one falls back to the default; a guard fails the build if app-level access (`asApp()`) is used anywhere in the resolvers except the one file that creates the demo project and Confluence space/page, and even there only for that purpose).
+- ✔ Overview page (per-project grouping with the demo project first, open / resolved / needs-a-look ordering, sitewide and per-project counts, status / explained / project filters, ranked search over projects and issue titles and keys, the starred filter, star list handling (toggle, validation, caps), per-project caps and honest truncation).
 - ✔ Visibility (a stored explanation or chat answer is shown only to someone who can see every source it used; legacy and unknown results are never shared).
 - ✔ Privacy and boundary guards (no author names or IDs stored, every cache expires, the agent never writes storage, the agent prompt's scope and refusal rules are present).
 - ✔ Rovo agent (key/context parsing, injection-safe search, identical not-found vs no-permission replies, AI-assisted candidate matching that can only pick from issues the user can see, fallback when the AI is unavailable, and a guard that fails the build if `asApp` ever appears in the agent code).
@@ -203,10 +221,11 @@ forge install --upgrade --site <your-domain>.atlassian.net --product jira --envi
 
 ### Using the app
 
-- **Issue panel:** open any Jira issue and find the **Recuerdo** panel. On an empty issue, click **Load sample data** to create demo issues.
-- **Overview page:** Jira's Apps menu → **Recuerdo**. Click **Load sample data** there to create demo issues in one click.
+- **First open:** Jira's Apps menu → **Recuerdo**. A welcome screen offers to create a dedicated demo project — keep the default name or type your own, click **Create demo project**, and wait a few seconds while the ten-issue incident story, its links, and its Confluence page are created. You'll only see this once per install.
+- **Issue panel:** open any Jira issue and find the **Recuerdo** panel. If an issue has no Recuerdo data yet, a subtle **Load sample data** action is available as a fallback (most people never need it, since the welcome screen already seeded a demo project).
+- **Overview page:** Jira's Apps menu → **Recuerdo**, any time after the welcome screen, shows what's open, resolved, and needs a look across your issues, grouped per project, with a search box and status filters.
 
-**Fastest way to see it (judges):** install from the link → Apps → **Recuerdo** → **Load sample data** → open **Checkout times out under load** → read the explanation in the Recuerdo panel → ask the Rovo agent _"Which ticket has 401 errors?"_. No variables, tokens or accounts to set up; the AI backend is already connected to the installed app.
+**Fastest way to see it (judges):** install from the link → Apps → **Recuerdo** → the welcome screen appears → create the demo project with the default name → open **Checkout times out under load** → read the explanation in the Recuerdo panel, including its linked Confluence page and Bitbucket pull request → ask the Rovo agent _"Why was the checkout outage resolved?"_. No variables, tokens or accounts to set up; the AI backend is already connected to the installed app.
 
 - **Rovo agent:** open Rovo chat in Jira, choose the **Recuerdo** agent, and ask _"Why was PROJ-123 resolved?"_ (Rovo must be enabled on the site).
 
