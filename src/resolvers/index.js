@@ -1645,7 +1645,7 @@ resolver.define("getOverview", async () => {
       issues.map(async (issue) => {
         try {
           const record = await kvs.get(cacheKeyFor(issue.key));
-          if (!record?.heading) return;
+            if (!record?.heading) return;
           if (isSelfContained(record)) {
             headlines.set(issue.key, record.heading);
             return;
