@@ -109,10 +109,45 @@ async function createDemoJiraProject(requestedName, accountId) {
 // space id afterwards (page creation is v2-only and wants that id, not the
 // key), so after creating via whichever endpoint worked, the space is
 // re-fetched by key through v2 to get a consistent id.
+async function listExistingSpaceKeys() {
+  const keys = [];
+  let cursor = null;
+  for (let page = 0; page < 5; page++) {
+    const res = cursor
+      ? await api
+          .asApp()
+          .requestConfluence(
+            route`/wiki/api/v2/spaces?limit=250&cursor=${cursor}`,
+            { headers: { Accept: "application/json" } },
+          )
+      : await api
+          .asApp()
+          .requestConfluence(route`/wiki/api/v2/spaces?limit=250`, {
+            headers: { Accept: "application/json" },
+          });
+    if (!res.ok) break;
+    const data = await res.json();
+    for (const s of data.results || []) if (s?.key) keys.push(s.key);
+    const next = data?._links?.next;
+    const match = typeof next === "string" ? next.match(/[?&]cursor=([^&]+)/) : null;
+    cursor = match ? decodeURIComponent(match[1]) : null;
+    if (!cursor) break;
+  }
+  return keys;
+}
+
 async function createDemoConfluenceSpace(requestedName) {
-  const spaceKey = deriveSpaceKey(requestedName, {
+  const baseKey = deriveSpaceKey(requestedName, {
     fallbackSuffix: String(Date.now()).slice(-4),
   });
+  const existingKeys = await listExistingSpaceKeys();
+  const spaceKey = pickFreeProjectKey(baseKey, existingKeys);
+  if (!spaceKey) {
+    return {
+      ok: false,
+      reason: `no free Confluence space key left near ${baseKey}`,
+    };
+  }
   const name = `${requestedName} — Architecture`;
 
   const v2Res = await api
@@ -138,9 +173,11 @@ async function createDemoConfluenceSpace(requestedName) {
         }),
       });
     if (!v1Res.ok) {
+      const v2Body = await v2Res.text().catch(() => "");
+      const v1Body = await v1Res.text().catch(() => "");
       return {
         ok: false,
-        reason: `space creation failed (v2 HTTP ${v2Res.status}, v1 HTTP ${v1Res.status})`,
+        reason: `space creation failed (key=${spaceKey}, v2 HTTP ${v2Res.status}: ${v2Body.slice(0, 120)}, v1 HTTP ${v1Res.status}: ${v1Body.slice(0, 120)})`,
       };
     }
   }

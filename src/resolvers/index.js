@@ -1630,15 +1630,29 @@ resolver.define("getOverview", async () => {
     const issues = (await res.json()).issues || [];
 
     // Recuerdo's own one-line explanation, where someone has opened the panel.
+    // Self-contained explanations are shown immediately; explanations that used
+    // linked issues or Confluence pages are shown only if this viewer can see
+    // every source in `record.scope` (memoized per request).
     const headlines = new Map();
+    const visibilityCache = new Map();
+    const canSee = (id) => {
+      if (!visibilityCache.has(id)) {
+        visibilityCache.set(id, canViewerSeeSource(id));
+      }
+      return visibilityCache.get(id);
+    };
     await Promise.all(
       issues.map(async (issue) => {
         try {
           const record = await kvs.get(cacheKeyFor(issue.key));
-          // Only self-contained explanations: one that used a linked or restricted
-          // source could reveal it to someone who cannot see that source.
-          if (record?.heading && isSelfContained(record))
+          if (!record?.heading) return;
+          if (isSelfContained(record)) {
             headlines.set(issue.key, record.heading);
+            return;
+          }
+          if (!Array.isArray(record.scope)) return;
+          const checks = await Promise.all(record.scope.map(canSee));
+          if (checks.every(Boolean)) headlines.set(issue.key, record.heading);
         } catch {
           /* no cached explanation */
         }

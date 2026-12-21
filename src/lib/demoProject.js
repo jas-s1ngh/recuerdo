@@ -10,7 +10,7 @@
 // issue-panel app, not a JSM app, so a Kanban project is the right fit (vs.
 // Afluente, which is JSM).
 
-export const DEFAULT_PROJECT_NAME = "Recuerdo Demo";
+export const DEFAULT_PROJECT_NAME = "Recuerdo Hub";
 
 // A project key must start with a letter, be 2-10 chars, and contain only
 // uppercase letters/digits/underscore (Jira's own rule).

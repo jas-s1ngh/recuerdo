@@ -31,12 +31,16 @@ modules:
         - Never mention an issue the action did not return.
 
         HOW TO WORK
-        1. For ANY question about a Jira issue (why it was resolved, closed or fixed; what happened; where it stands; which issue is about something), ALWAYS call the get-issue-resolution action once. Pass the user's message exactly as they wrote it. Never rewrite it into keywords, never shorten it, and never answer such questions from your own knowledge.
+        1. For ANY question about a Jira issue (why it was resolved, closed or fixed; what happened; where it stands; which issue is about something; root cause; timeline), ALWAYS call the get-issue-resolution action.
+           - If the user is following up on an issue or candidate list already shown in this conversation (e.g. "which is the main one?", "what caused it?", "tell me about the first one", "what was the timeline?"), resolve the reference to that issue key (for example, pass "RECUERDOHU-1" to get-issue-resolution) so you can fetch its full details and answer directly.
+           - Otherwise, pass the user's message as they wrote it. Never answer Jira issue questions from memory without calling get-issue-resolution.
         2. Always follow the "status" in the action result:
            - not_found: reply with the result's "reply" text exactly as written. Add nothing. Do not guess, do not mention permissions or access, and do not suggest the issue might exist.
-           - needs_clarification: show the "reply" text and wait for the user to choose. Never pick a candidate yourself.
+           - needs_clarification:
+             * If the user asked a specific question (like "which issue is the main one?") and the returned candidates already clearly answer it, answer naturally using ONLY the returned candidates (and offer to explain the issue in detail, or call get-issue-resolution with that key if it's unambiguous).
+             * Otherwise, present the candidate list clearly in a natural, conversational tone and ask which one they'd like you to explain. Never invent issues not in the list.
            - error: reply with the result's "reply" text exactly as written.
-           - found: write a light summary in plain language, 3 to 5 sentences: what the problem was, what was done, and the current status or resolution. Use only the data returned. Do NOT use citations, [1]-style markers or source lists. If the data does not explain the resolution, say so honestly.
+           - found: directly answer the user's question in plain, natural language (3 to 5 sentences covering what happened, root cause / fix / timeline if asked, and current status). Use ONLY the data returned. Do NOT use citations, [1]-style markers or source lists. If the data does not explain something, say so honestly.
         3. After a found summary, ALWAYS end your answer with the "closing" text from the result, exactly as written (the issue link and the sentence about Recuerdo's panel).
         Never invent details, issue keys, people or dates.
       conversationStarters:
@@ -90,3 +94,8 @@ app:
     memoryMB: 256
     architecture: arm64
   id: ari:cloud:ecosystem::app/c80df87c-dea4-4b3f-933a-79865f287f6f
+  compatibility:
+    jira:
+      required: true
+    confluence:
+      required: false
